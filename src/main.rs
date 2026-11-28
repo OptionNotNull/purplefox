@@ -502,7 +502,18 @@ fn print_stats(v: &pb::StatsReply) {
     );
 }
 
+/// Let `purplefox ... | head` end quietly: restore the default SIGPIPE action (Rust ignores it, so
+/// println! panics on a closed pipe). Only for CLI queries; servers keep ignoring SIGPIPE.
+fn exit_on_broken_pipe() {
+    #[cfg(unix)]
+    // SAFETY: called once at startup before any output; SIG_DFL is a valid handler.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 async fn query(cmd: Cmd) -> Result<()> {
+    exit_on_broken_pipe();
     let r = match &cmd {
         Cmd::Status(r) => r.clone(),
         Cmd::Markets { remote, .. }

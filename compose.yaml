@@ -1,6 +1,4 @@
-# Local dev:   docker compose up -d clickhouse   (then `cargo run -- serve`)
-# Full stack:  docker compose up -d --build
-# Secrets come from .env (see .env.example).
+# ClickHouse for purplefox. Run: docker compose up -d   (password from .env)
 name: purplefox
 
 services:
@@ -24,24 +22,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
-
-  purplefox:
-    build: .
-    restart: unless-stopped
-    depends_on:
-      clickhouse: { condition: service_healthy }
-    environment:
-      PURPLEFOX_CH_URL: http://clickhouse:8123
-      PURPLEFOX_CH_USER: purplefox
-      PURPLEFOX_CH_PASSWORD: ${PURPLEFOX_CH_PASSWORD}
-      PURPLEFOX_TOKEN: ${PURPLEFOX_TOKEN:?set PURPLEFOX_TOKEN in .env}
-      PURPLEFOX_COINS: ${PURPLEFOX_COINS:-btc,eth,sol,xrp}
-      PURPLEFOX_BOOK_RETAIN_DAYS: ${PURPLEFOX_BOOK_RETAIN_DAYS:-0}
-      PURPLEFOX_RAW_RETAIN_DAYS: ${PURPLEFOX_RAW_RETAIN_DAYS:-7}
-      RUST_LOG: ${RUST_LOG:-info}
-    ports:
-      - "${PURPLEFOX_PUBLISH:-127.0.0.1:8000}:8000"
-    stop_grace_period: 20s
 
 volumes:
   clickhouse-data:

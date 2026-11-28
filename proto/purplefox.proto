@@ -1,0 +1,138 @@
+syntax = "proto3";
+package purplefox.v1;
+
+// Internal API between the `purplefox` server and CLI.
+// Times are unix ms unless noted. Prices are 0..1 floats.
+service Purplefox {
+  rpc Status(StatusRequest) returns (StatusReply);
+  rpc Markets(RangeRequest) returns (MarketsReply);
+  rpc Trades(RangeRequest) returns (TradesReply);
+  rpc Changes(RangeRequest) returns (ChangesReply);
+  rpc Book(BookRequest) returns (BookReply);
+  rpc Ohlc(OhlcRequest) returns (OhlcReply);
+  // Row counts per UTC day for a table (used by `pull` to find what changed).
+  rpc ExportDays(ExportDaysRequest) returns (ExportDaysReply);
+  // One table-day as a Parquet file, streamed in chunks.
+  rpc ExportDay(ExportDayRequest) returns (stream ExportChunk);
+}
+
+message StatusRequest {}
+
+message ConnEvent {
+  int64 ts = 1;
+  string state = 2;
+  string detail = 3;
+}
+
+message StatusReply {
+  string upstream = 1;
+  optional int64 round_start = 2; // unix seconds
+  repeated string markets = 3;
+  optional int64 connected_since = 4;
+  optional int64 last_event = 5;
+  uint64 events_total = 6;
+  uint32 schema_version = 7;
+  uint64 db_bytes = 8;
+  uint64 n_markets = 9;
+  uint64 n_snapshots = 10;
+  uint64 n_book_changes = 11;
+  uint64 n_trades = 12;
+  uint64 n_raw_events = 13;
+  repeated ConnEvent recent_connections = 14;
+  int64 server_time = 15;
+}
+
+// Times are strings: unix s/ms, RFC3339, or relative like "10m" (parsed server-side).
+message RangeRequest {
+  optional string coin = 1;
+  optional string outcome = 2; // up | down
+  optional string from = 3;
+  optional string to = 4;
+  optional int64 limit = 5;
+}
+
+message Market {
+  string condition_id = 1;
+  string coin = 2;
+  string slug = 3;
+  string title = 4;
+  int64 round_start = 5; // unix seconds
+  int64 round_end = 6;
+  string up_token = 7;
+  string down_token = 8;
+}
+message MarketsReply { repeated Market markets = 1; }
+
+message Trade {
+  uint64 seq = 1;
+  string coin = 2;
+  string slug = 3;
+  string outcome = 4;
+  string side = 5; // taker: buy | sell
+  double price = 6;
+  double size = 7;
+  int64 ts = 8;
+}
+message TradesReply { repeated Trade trades = 1; }
+
+message Change {
+  uint64 seq = 1;
+  string coin = 2;
+  string slug = 3;
+  string outcome = 4;
+  string side = 5; // bid | ask
+  double price = 6;
+  double size = 7; // new total at level; 0 = removed
+  optional double best_bid = 8;
+  optional double best_ask = 9;
+  int64 ts = 10;
+}
+message ChangesReply { repeated Change changes = 1; }
+
+message BookRequest {
+  string coin = 1;
+  optional string at = 2;
+  uint32 depth = 3; // 0 = default (10)
+}
+message Level {
+  double price = 1;
+  double size = 2;
+}
+message Book {
+  repeated Level bids = 1; // best first
+  repeated Level asks = 2; // best first
+}
+message BookReply {
+  Market market = 1;
+  int64 at = 2;
+  Book up = 3;
+  Book down = 4;
+}
+
+message OhlcRequest {
+  RangeRequest range = 1;
+  string interval = 2; // e.g. "1m"
+}
+message Candle {
+  int64 ts = 1;
+  double open = 2;
+  double high = 3;
+  double low = 4;
+  double close = 5;
+  double volume = 6;
+  uint64 trades = 7;
+}
+message OhlcReply { repeated Candle candles = 1; }
+
+message ExportDaysRequest { string table = 1; }
+message DayCount {
+  string day = 1; // YYYY-MM-DD (UTC)
+  uint64 rows = 2;
+}
+message ExportDaysReply { repeated DayCount days = 1; }
+
+message ExportDayRequest {
+  string table = 1;
+  string day = 2;
+}
+message ExportChunk { bytes data = 1; }

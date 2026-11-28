@@ -1,0 +1,755 @@
+//! ClickHouse storage: connection, migrations, batched writer, read queries, export.
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clickhouse::{Client, Row};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::collector::Ev;
+use crate::util::{ROUND_SECS, now_ms, price_f, price_key};
+
+/// Ordered migrations. Append only; never edit one that has shipped.
+const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../migrations/0001_init.sql"))];
+
+#[derive(Clone, Debug)]
+pub struct DbConfig {
+    pub url: String,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+}
+
+pub fn client(cfg: &DbConfig) -> Client {
+    Client::default()
+        .with_url(&cfg.url)
+        .with_user(&cfg.user)
+        .with_password(&cfg.password)
+        .with_database(&cfg.database)
+}
+
+/// Split a migration file into statements (`;` at end of line).
+fn statements(sql: &str) -> Vec<String> {
+    let body: String = sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.split(";\n")
+        .map(|s| s.trim().trim_end_matches(';').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub async fn schema_version(c: &Client) -> Result<u32> {
+    Ok(
+        c.query("SELECT toUInt32(max(version)) FROM schema_migrations")
+            .fetch_one::<u32>()
+            .await
+            .unwrap_or(0),
+    )
+}
+
+/// Create the database if needed and apply pending migrations.
+/// ClickHouse DDL isn't transactional: a migration that fails halfway must be
+/// cleaned up by hand before retrying.
+pub async fn migrate(cfg: &DbConfig) -> Result<u32> {
+    let root = client(&DbConfig {
+        database: "default".into(),
+        ..cfg.clone()
+    });
+    root.query(&format!("CREATE DATABASE IF NOT EXISTS `{}`", cfg.database))
+        .execute()
+        .await
+        .context("connect to ClickHouse")?;
+    let c = client(cfg);
+    c.query(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version UInt32, name String, applied DateTime DEFAULT now()
+        ) ENGINE = MergeTree ORDER BY version",
+    )
+    .execute()
+    .await?;
+    let cur = schema_version(&c).await? as usize;
+    if cur > MIGRATIONS.len() {
+        bail!(
+            "database schema v{cur} is newer than this binary (v{})",
+            MIGRATIONS.len()
+        );
+    }
+    for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(cur) {
+        let v = (i + 1) as u32;
+        tracing::info!("applying migration {v} {name}");
+        for st in statements(sql) {
+            c.query(&st)
+                .execute()
+                .await
+                .with_context(|| format!("migration {name}: {st}"))?;
+        }
+        c.query("INSERT INTO schema_migrations (version, name) VALUES (?, ?)")
+            .bind(v)
+            .bind(*name)
+            .execute()
+            .await?;
+    }
+    Ok(MIGRATIONS.len() as u32)
+}
+
+/// Apply retention (TTL) to the time-series tables. 0 = keep forever.
+pub async fn set_retention(c: &Client, book_days: u32, raw_days: u32) -> Result<()> {
+    for t in ["book_snapshots", "book_changes"] {
+        let sql = if book_days == 0 {
+            format!("ALTER TABLE {t} REMOVE TTL")
+        } else {
+            format!("ALTER TABLE {t} MODIFY TTL toDateTime(recv) + INTERVAL {book_days} DAY")
+        };
+        if let Err(e) = c.query(&sql).execute().await {
+            // REMOVE TTL errors when there is no TTL; that's fine.
+            tracing::debug!("{sql}: {e}");
+        }
+    }
+    if raw_days > 0 {
+        c.query(&format!(
+            "ALTER TABLE raw_events MODIFY TTL toDateTime(recv) + INTERVAL {raw_days} DAY"
+        ))
+        .execute()
+        .await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- rows
+
+#[derive(Debug, Row, Serialize, Deserialize, Clone)]
+pub struct MarketRow {
+    pub coin: String,
+    pub slug: String,
+    pub title: String,
+    pub condition_id: String,
+    pub round_start: u32,
+    pub round_end: u32,
+    pub up_token: String,
+    pub down_token: String,
+}
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+pub struct SnapshotRow {
+    pub seq: u64,
+    pub coin: String,
+    pub slug: String,
+    pub outcome: String,
+    pub ts: i64,
+    pub recv: i64,
+    pub hash: String,
+    pub bid_price: Vec<f64>,
+    pub bid_size: Vec<f64>,
+    pub ask_price: Vec<f64>,
+    pub ask_size: Vec<f64>,
+}
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+pub struct ChangeRow {
+    pub seq: u64,
+    pub coin: String,
+    pub slug: String,
+    pub outcome: String,
+    pub side: String,
+    pub price: f64,
+    pub size: f64,
+    pub best_bid: Option<f64>,
+    pub best_ask: Option<f64>,
+    pub hash: String,
+    pub ts: i64,
+    pub recv: i64,
+}
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+pub struct TradeRow {
+    pub seq: u64,
+    pub coin: String,
+    pub slug: String,
+    pub outcome: String,
+    pub taker_side: String,
+    pub price: f64,
+    pub size: f64,
+    pub fee_rate_bps: Option<i64>,
+    pub ts: i64,
+    pub recv: i64,
+}
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+pub struct ConnRow {
+    pub ts: i64,
+    pub state: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+pub struct RawRow {
+    pub recv: i64,
+    pub event_type: String,
+    pub json: String,
+}
+
+// ---------------------------------------------------------------- writer
+
+#[derive(Default)]
+struct Batch {
+    markets: Vec<MarketRow>,
+    snapshots: Vec<SnapshotRow>,
+    changes: Vec<ChangeRow>,
+    trades: Vec<TradeRow>,
+    conns: Vec<ConnRow>,
+    raw: Vec<RawRow>,
+}
+
+async fn insert_all<T>(c: &Client, table: &str, rows: &mut Vec<T>) -> Result<()>
+where
+    T: Row + Serialize + for<'a> Row<Value<'a> = T>,
+{
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut ins = c.insert::<T>(table).await?;
+    for r in rows.iter() {
+        ins.write(r).await?;
+    }
+    ins.end().await?;
+    rows.clear();
+    Ok(())
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.markets.len()
+            + self.snapshots.len()
+            + self.changes.len()
+            + self.trades.len()
+            + self.conns.len()
+            + self.raw.len()
+    }
+
+    /// Each table is cleared only after its insert succeeds, so a failure retries the rest.
+    async fn flush(&mut self, c: &Client) -> Result<()> {
+        insert_all(c, "markets", &mut self.markets).await?;
+        insert_all(c, "book_snapshots", &mut self.snapshots).await?;
+        insert_all(c, "book_changes", &mut self.changes).await?;
+        insert_all(c, "trades", &mut self.trades).await?;
+        insert_all(c, "connections", &mut self.conns).await?;
+        insert_all(c, "raw_events", &mut self.raw).await?;
+        Ok(())
+    }
+}
+
+struct Writer {
+    seq: u64,
+    /// token -> (coin, slug, outcome)
+    tokens: HashMap<String, (String, String, &'static str)>,
+}
+
+impl Writer {
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn apply(&mut self, b: &mut Batch, ev: Ev) {
+        match ev {
+            Ev::Round(ms) => {
+                for m in ms {
+                    self.tokens
+                        .insert(m.up_token.clone(), (m.coin.clone(), m.slug.clone(), "up"));
+                    self.tokens.insert(
+                        m.down_token.clone(),
+                        (m.coin.clone(), m.slug.clone(), "down"),
+                    );
+                    b.markets.push(MarketRow {
+                        round_end: (m.round_start + ROUND_SECS) as u32,
+                        round_start: m.round_start as u32,
+                        coin: m.coin,
+                        slug: m.slug,
+                        title: m.title,
+                        condition_id: m.condition_id,
+                        up_token: m.up_token,
+                        down_token: m.down_token,
+                    });
+                }
+            }
+            Ev::Conn { state, detail } => b.conns.push(ConnRow {
+                ts: now_ms(),
+                state: state.into(),
+                detail,
+            }),
+            Ev::Raw {
+                recv_ms,
+                event_type,
+                json,
+            } => b.raw.push(RawRow {
+                recv: recv_ms,
+                event_type,
+                json,
+            }),
+            Ev::Book(e) => {
+                let Some((coin, slug, outcome)) = self.tokens.get(&e.asset_id).cloned() else {
+                    return;
+                };
+                let (bid_price, bid_size) = e.bids.into_iter().unzip();
+                let (ask_price, ask_size) = e.asks.into_iter().unzip();
+                b.snapshots.push(SnapshotRow {
+                    seq: self.next_seq(),
+                    coin,
+                    slug,
+                    outcome: outcome.into(),
+                    ts: e.ts_ms,
+                    recv: e.recv_ms,
+                    hash: e.hash.unwrap_or_default(),
+                    bid_price,
+                    bid_size,
+                    ask_price,
+                    ask_size,
+                });
+            }
+            Ev::Change(e) => {
+                let Some((coin, slug, outcome)) = self.tokens.get(&e.asset_id).cloned() else {
+                    return;
+                };
+                b.changes.push(ChangeRow {
+                    seq: self.next_seq(),
+                    coin,
+                    slug,
+                    outcome: outcome.into(),
+                    side: e.side.into(),
+                    price: e.price,
+                    size: e.size,
+                    best_bid: e.best_bid,
+                    best_ask: e.best_ask,
+                    hash: e.hash.unwrap_or_default(),
+                    ts: e.ts_ms,
+                    recv: e.recv_ms,
+                });
+            }
+            Ev::Trade(e) => {
+                let Some((coin, slug, outcome)) = self.tokens.get(&e.asset_id).cloned() else {
+                    return;
+                };
+                b.trades.push(TradeRow {
+                    seq: self.next_seq(),
+                    coin,
+                    slug,
+                    outcome: outcome.into(),
+                    taker_side: e.side.into(),
+                    price: e.price,
+                    size: e.size,
+                    fee_rate_bps: e.fee_rate_bps,
+                    ts: e.ts_ms,
+                    recv: e.recv_ms,
+                });
+            }
+        }
+    }
+}
+
+/// Max buffered rows while ClickHouse is unreachable before raw/changes are dropped.
+const MAX_BUFFER: usize = 2_000_000;
+
+/// Writer loop: buffers events and flushes every 500ms (or at 50k rows).
+/// If ClickHouse is down it keeps buffering and retries on the next tick.
+pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>) -> Result<()> {
+    let seq: u64 = c
+        .query(
+            "SELECT toUInt64(greatest(
+                ifNull((SELECT max(seq) FROM book_snapshots), 0),
+                ifNull((SELECT max(seq) FROM book_changes), 0),
+                ifNull((SELECT max(seq) FROM trades), 0)))",
+        )
+        .fetch_one()
+        .await
+        .context("read max seq")?;
+    tracing::info!("writer started at seq {seq}");
+    let mut w = Writer {
+        seq,
+        tokens: HashMap::new(),
+    };
+    let mut b = Batch::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut failing = false;
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(ev) => {
+                    w.apply(&mut b, ev);
+                    if b.len() < 50_000 { continue; }
+                }
+                None => return b.flush(&c).await, // shutdown: final flush
+            },
+            _ = tick.tick() => {}
+        }
+        if b.len() == 0 {
+            continue;
+        }
+        match b.flush(&c).await {
+            Ok(()) if failing => {
+                tracing::info!("ClickHouse writes recovered");
+                failing = false;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                if !failing {
+                    tracing::error!("ClickHouse write failed, buffering: {e:#}");
+                    failing = true;
+                }
+                if b.len() > MAX_BUFFER {
+                    tracing::error!(
+                        "buffer over {MAX_BUFFER} rows, dropping raw events and book changes"
+                    );
+                    b.raw.clear();
+                    b.changes.clear();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- queries
+
+/// Common filter for range queries. Times are unix ms.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    pub coin: Option<String>,
+    pub outcome: Option<String>,
+    pub from: i64,
+    pub to: i64,
+    pub limit: u64,
+}
+
+impl Filter {
+    /// WHERE clause; binds go in order: from, to, [coin], [outcome].
+    fn clause(&self, time_col: &str) -> String {
+        let mut w = format!(
+            "{time_col} >= fromUnixTimestamp64Milli(toInt64(?)) AND {time_col} < fromUnixTimestamp64Milli(toInt64(?))"
+        );
+        if self.coin.is_some() {
+            w += " AND coin = ?";
+        }
+        if self.outcome.is_some() {
+            w += " AND outcome = ?";
+        }
+        w
+    }
+
+    fn bind(&self, mut q: clickhouse::query::Query) -> clickhouse::query::Query {
+        q = q.bind(self.from).bind(self.to);
+        if let Some(c) = &self.coin {
+            q = q.bind(c);
+        }
+        if let Some(o) = &self.outcome {
+            q = q.bind(o);
+        }
+        q
+    }
+}
+
+pub async fn markets(c: &Client, f: &Filter) -> Result<Vec<MarketRow>> {
+    let mut sql = String::from(
+        "SELECT ?fields FROM markets FINAL
+         WHERE toInt64(toUnixTimestamp(round_end)) * 1000 > ? AND toInt64(toUnixTimestamp(round_start)) * 1000 < ?",
+    );
+    if f.coin.is_some() {
+        sql += " AND coin = ?";
+    }
+    sql += " ORDER BY round_start DESC, coin LIMIT ?";
+    let mut q = c.query(&sql).bind(f.from).bind(f.to);
+    if let Some(coin) = &f.coin {
+        q = q.bind(coin);
+    }
+    Ok(q.bind(f.limit).fetch_all().await?)
+}
+
+pub async fn trades(c: &Client, f: &Filter) -> Result<Vec<TradeRow>> {
+    let sql = format!(
+        "SELECT ?fields FROM trades WHERE {} ORDER BY ts DESC, seq DESC LIMIT ?",
+        f.clause("ts")
+    );
+    Ok(f.bind(c.query(&sql)).bind(f.limit).fetch_all().await?)
+}
+
+pub async fn changes(c: &Client, f: &Filter) -> Result<Vec<ChangeRow>> {
+    let sql = format!(
+        "SELECT ?fields FROM book_changes WHERE {} ORDER BY seq DESC LIMIT ?",
+        f.clause("recv")
+    );
+    Ok(f.bind(c.query(&sql)).bind(f.limit).fetch_all().await?)
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Book {
+    /// (price, size), best first
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+}
+
+#[derive(Row, Deserialize)]
+struct LevelChange {
+    side: String,
+    price: f64,
+    size: f64,
+}
+
+/// Apply level changes on top of a snapshot and return the top `depth` levels.
+fn build_book(snap: Option<&SnapshotRow>, changes: &[LevelChange], depth: usize) -> Book {
+    let mut bids: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut asks: BTreeMap<i64, f64> = BTreeMap::new();
+    if let Some(s) = snap {
+        bids.extend(
+            s.bid_price
+                .iter()
+                .zip(&s.bid_size)
+                .map(|(p, z)| (price_key(*p), *z)),
+        );
+        asks.extend(
+            s.ask_price
+                .iter()
+                .zip(&s.ask_size)
+                .map(|(p, z)| (price_key(*p), *z)),
+        );
+    }
+    for r in changes {
+        let m = if r.side == "bid" {
+            &mut bids
+        } else {
+            &mut asks
+        };
+        m.insert(price_key(r.price), r.size);
+    }
+    bids.retain(|_, s| *s > 0.0);
+    asks.retain(|_, s| *s > 0.0);
+    Book {
+        bids: bids
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|(&p, &s)| (price_f(p), s))
+            .collect(),
+        asks: asks
+            .iter()
+            .take(depth)
+            .map(|(&p, &s)| (price_f(p), s))
+            .collect(),
+    }
+}
+
+/// Rebuild one outcome's book as of `at` (recv ms): latest snapshot + later changes.
+async fn book_side(c: &Client, slug: &str, outcome: &str, at: i64, depth: usize) -> Result<Book> {
+    let snap: Option<SnapshotRow> = c
+        .query(
+            "SELECT ?fields FROM book_snapshots
+             WHERE slug = ? AND outcome = ? AND recv <= fromUnixTimestamp64Milli(toInt64(?))
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(slug)
+        .bind(outcome)
+        .bind(at)
+        .fetch_optional()
+        .await?;
+    let after = snap.as_ref().map_or(0, |s| s.seq);
+    let changes: Vec<LevelChange> = c
+        .query(
+            "SELECT side, price, size FROM book_changes
+             WHERE slug = ? AND outcome = ? AND seq > ? AND recv <= fromUnixTimestamp64Milli(toInt64(?))
+             ORDER BY seq",
+        )
+        .bind(slug)
+        .bind(outcome)
+        .bind(after)
+        .bind(at)
+        .fetch_all()
+        .await?;
+    Ok(build_book(snap.as_ref(), &changes, depth))
+}
+
+pub async fn book(
+    c: &Client,
+    coin: &str,
+    at: i64,
+    depth: usize,
+) -> Result<Option<(MarketRow, Book, Book)>> {
+    let m: Option<MarketRow> = c
+        .query(
+            "SELECT ?fields FROM markets FINAL WHERE coin = ?
+             AND toInt64(toUnixTimestamp(round_start)) * 1000 <= ? AND toInt64(toUnixTimestamp(round_end)) * 1000 > ?
+             LIMIT 1",
+        )
+        .bind(coin)
+        .bind(at)
+        .bind(at)
+        .fetch_optional()
+        .await?;
+    let Some(m) = m else { return Ok(None) };
+    let up = book_side(c, &m.slug, "up", at, depth).await?;
+    let down = book_side(c, &m.slug, "down", at, depth).await?;
+    Ok(Some((m, up, down)))
+}
+
+#[derive(Debug, Row, Deserialize, PartialEq)]
+pub struct Candle {
+    pub ts: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub trades: u64,
+}
+
+pub async fn ohlc(c: &Client, f: &Filter, interval_secs: u64) -> Result<Vec<Candle>> {
+    // Inner query aggregates; outer renames `bucket` to `ts` (avoids alias clash with trades.ts).
+    let sql = format!(
+        "SELECT bucket AS ts, open, high, low, close, volume, trades FROM (
+           SELECT toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL {interval_secs} SECOND), 3)) AS bucket,
+                  argMin(price, seq) AS open, max(price) AS high, min(price) AS low,
+                  argMax(price, seq) AS close, sum(price * size) AS volume, count() AS trades
+           FROM trades WHERE {} GROUP BY bucket
+         ) ORDER BY ts",
+        f.clause("ts")
+    );
+    Ok(f.bind(c.query(&sql)).fetch_all().await?)
+}
+
+pub async fn connections(c: &Client, limit: u64) -> Result<Vec<ConnRow>> {
+    Ok(
+        c.query("SELECT ?fields FROM connections ORDER BY ts DESC LIMIT ?")
+            .bind(limit)
+            .fetch_all()
+            .await?,
+    )
+}
+
+#[derive(Debug, Row, Deserialize, Default)]
+pub struct Counts {
+    pub markets: u64,
+    pub snapshots: u64,
+    pub book_changes: u64,
+    pub trades: u64,
+    pub raw_events: u64,
+    pub bytes: u64,
+}
+
+pub async fn counts(c: &Client) -> Result<Counts> {
+    Ok(c.query(
+        "SELECT
+            sumIf(rows, table = 'markets') AS markets,
+            sumIf(rows, table = 'book_snapshots') AS snapshots,
+            sumIf(rows, table = 'book_changes') AS book_changes,
+            sumIf(rows, table = 'trades') AS trades,
+            sumIf(rows, table = 'raw_events') AS raw_events,
+            sum(bytes_on_disk) AS bytes
+         FROM system.parts WHERE active AND database = currentDatabase()",
+    )
+    .fetch_one()
+    .await?)
+}
+
+// ---------------------------------------------------------------- export (pull)
+
+/// Tables `pull` exports, with the column used to bucket rows into UTC days.
+pub const EXPORT_TABLES: &[(&str, &str)] = &[
+    ("markets", "round_start"),
+    ("book_snapshots", "recv"),
+    ("book_changes", "recv"),
+    ("trades", "recv"),
+    ("connections", "ts"),
+    ("raw_events", "recv"),
+];
+
+pub fn day_col(table: &str) -> Option<&'static str> {
+    EXPORT_TABLES
+        .iter()
+        .find(|(t, _)| *t == table)
+        .map(|(_, c)| *c)
+}
+
+#[derive(Debug, Row, Deserialize)]
+pub struct DayCount {
+    pub day: String,
+    pub rows: u64,
+}
+
+pub async fn export_days(c: &Client, table: &str) -> Result<Vec<DayCount>> {
+    let col = day_col(table).context("unknown table")?;
+    let fin = if table == "markets" { " FINAL" } else { "" };
+    Ok(c.query(&format!(
+        "SELECT toString(toDate({col})) AS day, count() AS rows FROM {table}{fin} GROUP BY day ORDER BY day"
+    ))
+    .fetch_all()
+    .await?)
+}
+
+/// Stream one table-day as Parquet bytes, ordered for replay (by seq where present).
+pub fn export_day(c: &Client, table: &str, day: &str) -> Result<clickhouse::query::BytesCursor> {
+    let col = day_col(table).context("unknown table")?;
+    if day.len() != 10 || !day.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        bail!("bad day {day}");
+    }
+    let (fin, order) = match table {
+        "markets" => (" FINAL", "round_start, coin"),
+        "book_snapshots" | "book_changes" | "trades" => ("", "seq"),
+        _ => ("", col),
+    };
+    let sql =
+        format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}");
+    Ok(c.query(&sql).bind(day).fetch_bytes("Parquet")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_statements() {
+        let s = statements(
+            "-- c\nCREATE TABLE a (x Int8)\nENGINE = Log;\n\nCREATE TABLE b (y Int8) ENGINE = Log;\n",
+        );
+        assert_eq!(s.len(), 2);
+        assert!(s[0].starts_with("CREATE TABLE a"));
+        assert_eq!(statements(MIGRATIONS[0].1).len(), 6);
+    }
+
+    #[test]
+    fn book_from_snapshot_and_changes() {
+        let snap = SnapshotRow {
+            seq: 1,
+            coin: "btc".into(),
+            slug: "s".into(),
+            outcome: "up".into(),
+            ts: 0,
+            recv: 0,
+            hash: String::new(),
+            bid_price: vec![0.48, 0.47],
+            bid_size: vec![10.0, 5.0],
+            ask_price: vec![0.52],
+            ask_size: vec![8.0],
+        };
+        let ch = |side: &str, price, size| LevelChange {
+            side: side.into(),
+            price,
+            size,
+        };
+        let b = build_book(
+            Some(&snap),
+            &[
+                ch("bid", 0.49, 3.0),
+                ch("bid", 0.48, 0.0),
+                ch("ask", 0.1 + 0.41, 1.0),
+            ],
+            10,
+        );
+        assert_eq!(b.bids, vec![(0.49, 3.0), (0.47, 5.0)]);
+        assert_eq!(b.asks, vec![(0.51, 1.0), (0.52, 8.0)]);
+        assert_eq!(
+            build_book(None, &[ch("bid", 0.5, 1.0)], 10).bids,
+            vec![(0.5, 1.0)]
+        );
+        assert_eq!(build_book(Some(&snap), &[], 1).bids.len(), 1);
+    }
+}

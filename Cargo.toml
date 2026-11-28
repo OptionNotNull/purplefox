@@ -1,0 +1,31 @@
+[package]
+name = "purplefox"
+version = "0.1.0"
+edition = "2024"
+description = "Polymarket 5m Up/Down recorder: websocket -> SQLite, ClickHouse, gRPC API, CLI"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+humantime = "2"
+prost = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2"] }
+clickhouse = { version = "0.15.3", features = ["zstd"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14.9", features = ["zstd", "tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14.9"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[build-dependencies]
+protox = "0.10.0"
+tonic-prost-build = "0.14.9"
+
+[profile.release]
+strip = true

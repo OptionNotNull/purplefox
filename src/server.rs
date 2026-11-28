@@ -5,14 +5,12 @@ use clickhouse::Client;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 
-use crate::collector::SharedStatus;
 use crate::db::{self, Filter};
 use crate::pb::{self, purplefox_server::Purplefox};
 use crate::util::{now_ms, parse_time};
 
 pub struct Svc {
     pub ch: Client,
-    pub status: SharedStatus,
 }
 
 const HOUR: i64 = 3_600_000;
@@ -85,16 +83,14 @@ type Res<T> = Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl Purplefox for Svc {
     async fn status(&self, _: Request<pb::StatusRequest>) -> Res<pb::StatusReply> {
-        let s = self.status.lock().unwrap().clone();
+        let s = db::collector_status(&self.ch).await.map_err(internal)?;
         let counts = db::counts(&self.ch).await.map_err(internal)?;
         let conns = db::connections(&self.ch, 10).await.map_err(internal)?;
         Ok(Response::new(pb::StatusReply {
             upstream: s.upstream,
-            round_start: s.round_start.map(|v| v as i64),
+            round_start: s.round_start,
             markets: s.markets,
-            connected_since: s.connected_since_ms,
-            last_event: s.last_event_ms,
-            events_total: s.events_total,
+            last_event: s.last_event,
             schema_version: db::schema_version(&self.ch).await.map_err(internal)?,
             db_bytes: counts.bytes,
             n_markets: counts.markets,

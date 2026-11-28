@@ -24,13 +24,13 @@ message ConnEvent {
   string detail = 3;
 }
 
+// Built from the database (the API and collector are separate processes).
 message StatusReply {
-  string upstream = 1;
-  optional int64 round_start = 2; // unix seconds
-  repeated string markets = 3;
-  optional int64 connected_since = 4;
-  optional int64 last_event = 5;
-  uint64 events_total = 6;
+  reserved 4, 6;
+  string upstream = 1;            // state of the latest connection event
+  optional int64 round_start = 2; // current round, unix seconds
+  repeated string markets = 3;    // current round slugs
+  optional int64 last_event = 5;  // latest stored book change/trade (recv)
   uint32 schema_version = 7;
   uint64 db_bytes = 8;
   uint64 n_markets = 9;

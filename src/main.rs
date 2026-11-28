@@ -10,10 +10,11 @@ pub mod pb {
 }
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use tokio::sync::watch;
 use tonic::codec::CompressionEncoding;
 
 use client::{cents, n2, opt_cents, opt_time, print_book, print_json, table, time};
@@ -110,8 +111,22 @@ impl DbArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the collector + gRPC server (on the VPS)
-    Serve(ServeArgs),
+    /// Collector + gRPC API in one process (local dev)
+    Serve {
+        #[command(flatten)]
+        collect: CollectArgs,
+        #[command(flatten)]
+        api: ApiOpts,
+    },
+    /// Collector only: Polymarket websocket -> ClickHouse
+    Collect(CollectArgs),
+    /// gRPC API only (stateless; run several behind a proxy)
+    Api {
+        #[command(flatten)]
+        db: DbArgs,
+        #[command(flatten)]
+        api: ApiOpts,
+    },
     /// Apply pending ClickHouse migrations and exit
     Migrate(DbArgs),
     /// Collector state, row counts, recent connection events
@@ -172,15 +187,10 @@ enum Cmd {
     },
 }
 
-#[derive(Args)]
-struct ServeArgs {
+#[derive(Args, Clone)]
+struct CollectArgs {
     #[command(flatten)]
     db: DbArgs,
-    #[arg(long, env = "PURPLEFOX_BIND", default_value = "127.0.0.1:8000")]
-    bind: std::net::SocketAddr,
-    /// API bearer token; if unset the API is open (only safe on localhost)
-    #[arg(long, env = "PURPLEFOX_TOKEN", hide_env_values = true)]
-    token: Option<String>,
     #[arg(
         long,
         env = "PURPLEFOX_COINS",
@@ -194,6 +204,26 @@ struct ServeArgs {
     /// Delete raw websocket JSON older than N days (0 = don't store raw at all)
     #[arg(long, env = "PURPLEFOX_RAW_RETAIN_DAYS", default_value_t = 7)]
     raw_retain_days: u32,
+    /// Only the process holding this lock writes. A new collector connects and buffers,
+    /// then takes over when the old one exits (zero-gap deploys).
+    #[arg(
+        long,
+        env = "PURPLEFOX_LOCK",
+        default_value = "purplefox-collector.lock"
+    )]
+    lock: PathBuf,
+    /// Written once upstream is connected (for container health checks)
+    #[arg(long, env = "PURPLEFOX_READY_FILE")]
+    ready_file: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+struct ApiOpts {
+    #[arg(long, env = "PURPLEFOX_BIND", default_value = "127.0.0.1:8000")]
+    bind: std::net::SocketAddr,
+    /// API bearer token; if unset the API is open (only safe on localhost)
+    #[arg(long, env = "PURPLEFOX_TOKEN", hide_env_values = true)]
+    token: Option<String>,
 }
 
 #[tokio::main]
@@ -207,7 +237,15 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     match Cli::parse().cmd {
-        Cmd::Serve(a) => serve(a).await,
+        Cmd::Serve { collect: c, api: a } => {
+            let stop = stop_signal();
+            let cfg = c.db.cfg();
+            // Either half failing stops the process.
+            tokio::try_join!(run_collect(c, stop.clone()), run_api(cfg, a, stop))?;
+            Ok(())
+        }
+        Cmd::Collect(c) => run_collect(c, stop_signal()).await,
+        Cmd::Api { db, api } => run_api(db.cfg(), api, stop_signal()).await,
         Cmd::Migrate(d) => {
             println!("schema at v{}", db::migrate(&d.cfg()).await?);
             Ok(())
@@ -216,55 +254,117 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn serve(a: ServeArgs) -> Result<()> {
-    let cfg = a.db.cfg();
-    // ClickHouse may still be starting (docker compose); retry for a while.
+/// Resolves on SIGINT/SIGTERM; clone it to share one signal between tasks.
+fn stop_signal() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+        }
+        #[cfg(not(unix))]
+        let _ = ctrl_c.await;
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+async fn stopped(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+/// Apply migrations, retrying while ClickHouse starts up.
+async fn migrate_wait(cfg: &db::DbConfig) -> Result<u32> {
     let mut tries = 0;
-    let version = loop {
-        match db::migrate(&cfg).await {
-            Ok(v) => break v,
+    loop {
+        match db::migrate(cfg).await {
+            Ok(v) => return Ok(v),
             Err(e) if tries < 30 => {
                 tries += 1;
                 tracing::warn!("ClickHouse not ready ({e:#}), retrying");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
             Err(e) => return Err(e),
         }
-    };
-    tracing::info!("schema v{version}");
+    }
+}
+
+async fn run_collect(a: CollectArgs, stop: watch::Receiver<bool>) -> Result<()> {
+    let cfg = a.db.cfg();
+    tracing::info!("schema v{}", migrate_wait(&cfg).await?);
     let ch = db::client(&cfg);
     db::set_retention(&ch, a.book_retain_days, a.raw_retain_days).await?;
-    if a.token.is_none() {
-        tracing::warn!("PURPLEFOX_TOKEN not set: API has no auth");
+    if let Some(f) = &a.ready_file {
+        let _ = std::fs::remove_file(f);
     }
 
-    let status: collector::SharedStatus = Arc::new(Mutex::new(collector::Status::default()));
-    let (tx, rx) = tokio::sync::mpsc::channel(100_000);
-    let writer = tokio::spawn({
-        let ch = ch.clone();
-        async move {
-            let r = db::run_writer(ch, rx).await;
-            if let Err(e) = &r {
-                // Without a writer nothing is stored; exit so systemd/docker restarts us.
-                tracing::error!("writer stopped: {e:#}");
-                std::process::exit(1);
-            }
-            r
-        }
-    });
-    tx.send(collector::Ev::Conn {
-        state: "startup",
-        detail: env!("CARGO_PKG_VERSION").into(),
-    })
-    .await?;
+    // Connect upstream right away; events queue in the channel until we hold the lock.
+    let (tx, rx) = tokio::sync::mpsc::channel(1_000_000);
     let collector = tokio::spawn(collector::run(
         a.coins.clone(),
         a.raw_retain_days > 0,
         tx,
-        status.clone(),
+        a.ready_file.clone(),
     ));
 
-    let svc = server::Svc { ch, status };
+    let path = a.lock.clone();
+    let lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        f.lock()?;
+        Ok(f)
+    });
+    tracing::info!("waiting for collector lock {}", a.lock.display());
+    let lock = tokio::select! {
+        r = lock => r??,
+        _ = stopped(stop.clone()) => {
+            collector.abort();
+            return Ok(());
+        }
+    };
+    // Whatever the previous collector already stored is dropped from our buffer.
+    let cutoff = db::max_recv(&ch).await?;
+    tracing::info!(
+        "collector lock acquired; writing events received after {}",
+        util::fmt_ms(cutoff)
+    );
+
+    let writer = tokio::spawn(async move {
+        let r = db::run_writer(ch, rx, cutoff).await;
+        if let Err(e) = &r {
+            // Without a writer nothing is stored; exit so docker restarts us.
+            tracing::error!("writer stopped: {e:#}");
+            std::process::exit(1);
+        }
+        r
+    });
+
+    stopped(stop).await;
+    tracing::info!("stopping collector, flushing writes");
+    collector.abort();
+    let _ = collector.await; // drops the last sender, so the writer drains and returns
+    match tokio::time::timeout(Duration::from_secs(15), writer).await {
+        Ok(Ok(Err(e))) => tracing::error!("final flush failed: {e:#}"),
+        Err(_) => tracing::error!("final flush timed out"),
+        _ => tracing::info!("flushed"),
+    }
+    drop(lock); // released only after the final flush
+    Ok(())
+}
+
+async fn run_api(cfg: db::DbConfig, a: ApiOpts, stop: watch::Receiver<bool>) -> Result<()> {
+    if a.token.is_none() {
+        tracing::warn!("PURPLEFOX_TOKEN not set: API has no auth");
+    }
+    let svc = server::Svc {
+        ch: db::client(&cfg),
+    };
     let grpc = tonic::service::interceptor::InterceptedService::new(
         pb::purplefox_server::PurplefoxServer::new(svc)
             .send_compressed(CompressionEncoding::Zstd)
@@ -272,34 +372,12 @@ async fn serve(a: ServeArgs) -> Result<()> {
             .max_encoding_message_size(256 << 20),
         server::auth(a.token),
     );
-    tracing::info!("gRPC listening on {} coins={:?}", a.bind, a.coins);
+    tracing::info!("gRPC listening on {}", a.bind);
     tonic::transport::Server::builder()
         .add_service(grpc)
-        .serve_with_shutdown(a.bind, shutdown())
+        .serve_with_shutdown(a.bind, stopped(stop))
         .await?;
-
-    // Stop the collector (drops the sender) and let the writer flush what it has.
-    tracing::info!("shutting down, flushing writes");
-    collector.abort();
-    let _ = collector.await;
-    match tokio::time::timeout(std::time::Duration::from_secs(10), writer).await {
-        Ok(Ok(Err(e))) => tracing::error!("final flush failed: {e:#}"),
-        Err(_) => tracing::error!("final flush timed out"),
-        _ => {}
-    }
     Ok(())
-}
-
-async fn shutdown() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
-    }
-    #[cfg(not(unix))]
-    let _ = ctrl_c.await;
 }
 
 async fn query(cmd: Cmd) -> Result<()> {
@@ -323,7 +401,6 @@ async fn query(cmd: Cmd) -> Result<()> {
             println!("upstream     {}", v.upstream);
             println!("round        {}", opt_time(v.round_start.map(|t| t * 1000)));
             println!("last event   {}", opt_time(v.last_event));
-            println!("events       {}", v.events_total);
             println!(
                 "db           v{}  {:.1} MB  markets={} trades={} changes={} snapshots={} raw={}",
                 v.schema_version,

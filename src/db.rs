@@ -244,6 +244,10 @@ impl Batch {
 
 struct Writer {
     seq: u64,
+    /// Handover: drop changes/trades/raw received at or before this (the previous
+    /// collector stored them). Snapshots are always kept; they only reset book state.
+    cutoff: i64,
+    dropped: u64,
     /// token -> (coin, slug, outcome)
     tokens: HashMap<String, (String, String, &'static str)>,
 }
@@ -254,8 +258,17 @@ impl Writer {
         self.seq
     }
 
+    fn stale(&mut self, recv: i64) -> bool {
+        let s = recv <= self.cutoff;
+        self.dropped += s as u64;
+        s
+    }
+
     fn apply(&mut self, b: &mut Batch, ev: Ev) {
         match ev {
+            Ev::Raw { recv_ms, .. } if self.stale(recv_ms) => {}
+            Ev::Change(ref e) if self.stale(e.recv_ms) => {}
+            Ev::Trade(ref e) if self.stale(e.recv_ms) => {}
             Ev::Round(ms) => {
                 for m in ms {
                     self.tokens
@@ -355,7 +368,7 @@ const MAX_BUFFER: usize = 2_000_000;
 
 /// Writer loop: buffers events and flushes every 500ms (or at 50k rows).
 /// If ClickHouse is down it keeps buffering and retries on the next tick.
-pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>) -> Result<()> {
+pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>, cutoff: i64) -> Result<()> {
     let seq: u64 = c
         .query(
             "SELECT toUInt64(greatest(
@@ -369,8 +382,11 @@ pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>) -> Result<()> {
     tracing::info!("writer started at seq {seq}");
     let mut w = Writer {
         seq,
+        cutoff,
+        dropped: 0,
         tokens: HashMap::new(),
     };
+    let mut reported = false;
     let mut b = Batch::default();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut failing = false;
@@ -387,6 +403,13 @@ pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>) -> Result<()> {
         }
         if b.len() == 0 {
             continue;
+        }
+        if !reported && w.dropped > 0 {
+            tracing::info!(
+                "handover: dropped {} events the previous collector already stored",
+                w.dropped
+            );
+            reported = true;
         }
         match b.flush(&c).await {
             Ok(()) if failing => {
@@ -409,6 +432,19 @@ pub async fn run_writer(c: Client, mut rx: mpsc::Receiver<Ev>) -> Result<()> {
             }
         }
     }
+}
+
+/// Latest stored event time (ms) across changes, trades and raw; 0 if empty.
+pub async fn max_recv(c: &Client) -> Result<i64> {
+    Ok(c.query(
+        // Scalar subqueries are Nullable in ClickHouse, hence ifNull.
+        "SELECT toInt64(greatest(
+            ifNull((SELECT toUnixTimestamp64Milli(max(recv)) FROM book_changes), 0),
+            ifNull((SELECT toUnixTimestamp64Milli(max(recv)) FROM trades), 0),
+            ifNull((SELECT toUnixTimestamp64Milli(max(recv)) FROM raw_events), 0)))",
+    )
+    .fetch_one()
+    .await?)
 }
 
 // ---------------------------------------------------------------- queries
@@ -623,6 +659,39 @@ pub async fn connections(c: &Client, limit: u64) -> Result<Vec<ConnRow>> {
             .fetch_all()
             .await?,
     )
+}
+
+/// Collector view for `status`, derived from what it has stored.
+pub struct CollectorStatus {
+    pub upstream: String,
+    pub round_start: Option<i64>,
+    pub markets: Vec<String>,
+    pub last_event: Option<i64>,
+}
+
+pub async fn collector_status(c: &Client) -> Result<CollectorStatus> {
+    let last: Option<ConnRow> = c
+        .query("SELECT ?fields FROM connections ORDER BY ts DESC LIMIT 1")
+        .fetch_optional()
+        .await?;
+    let now = now_ms() / 1000;
+    let cur: Vec<MarketRow> = c
+        .query(
+            "SELECT ?fields FROM markets FINAL
+             WHERE toInt64(toUnixTimestamp(round_start)) <= ? AND toInt64(toUnixTimestamp(round_end)) > ?
+             ORDER BY coin",
+        )
+        .bind(now)
+        .bind(now)
+        .fetch_all()
+        .await?;
+    let latest = max_recv(c).await.context("max recv")?;
+    Ok(CollectorStatus {
+        upstream: last.map_or("unknown".into(), |l| format!("{} ({})", l.state, l.detail)),
+        round_start: cur.first().map(|m| m.round_start as i64),
+        markets: cur.into_iter().map(|m| m.slug).collect(),
+        last_event: (latest > 0).then_some(latest),
+    })
 }
 
 #[derive(Debug, Row, Deserialize, Default)]

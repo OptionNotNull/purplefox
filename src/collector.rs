@@ -1,16 +1,23 @@
 //! Upstream Polymarket CLOB market websocket -> parsed events for the DB writer.
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::lookup::{self, MarketInfo};
 use crate::util::{ROUND_SECS, now_ms, now_secs, num, round_start, round4};
+
+/// Open the next round's connection this many seconds before it starts.
+const LEAD_SECS: u64 = 60;
+/// Keep a round's connection this many seconds after it ends (late trades, settlement).
+const TAIL_SECS: u64 = 15;
 
 const WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
@@ -66,18 +73,6 @@ pub struct TradeEv {
     pub size: f64,
     pub fee_rate_bps: Option<i64>,
 }
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct Status {
-    pub upstream: String,
-    pub round_start: Option<u64>,
-    pub markets: Vec<String>,
-    pub connected_since_ms: Option<i64>,
-    pub last_event_ms: Option<i64>,
-    pub events_total: u64,
-}
-
-pub type SharedStatus = Arc<Mutex<Status>>;
 
 // ---- raw upstream shapes ----
 
@@ -215,10 +210,13 @@ pub fn parse_event(ev: &Value, recv_ms: i64) -> Vec<Ev> {
     }
 }
 
+#[derive(Clone)]
 struct Ctx {
     tx: mpsc::Sender<Ev>,
-    status: SharedStatus,
     raw: bool,
+    /// Touched once the first session is connected (container readiness probe).
+    ready_file: Option<PathBuf>,
+    ready: Arc<AtomicBool>,
 }
 
 impl Ctx {
@@ -228,12 +226,16 @@ impl Ctx {
     }
 
     async fn conn(&self, state: &'static str, detail: String) {
-        {
-            let mut s = self.status.lock().unwrap();
-            s.upstream = state.to_string();
-            s.connected_since_ms = (state == "connected").then(now_ms);
-        }
         self.send(Ev::Conn { state, detail }).await;
+    }
+
+    fn mark_ready(&self) {
+        if !self.ready.swap(true, Ordering::Relaxed)
+            && let Some(f) = &self.ready_file
+            && let Err(e) = std::fs::write(f, b"ready")
+        {
+            tracing::warn!("write {}: {e}", f.display());
+        }
     }
 
     async fn handle_text(&self, t: &str) {
@@ -248,12 +250,12 @@ impl Ctx {
             _ => return,
         };
         for item in items {
-            let et = item
-                .get("event_type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
             if self.raw {
+                let et = item
+                    .get("event_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
                 self.send(Ev::Raw {
                     recv_ms: recv,
                     event_type: et,
@@ -264,22 +266,19 @@ impl Ctx {
             for e in parse_event(&item, recv) {
                 self.send(e).await;
             }
-            let mut s = self.status.lock().unwrap();
-            s.events_total += 1;
-            s.last_event_ms = Some(recv);
         }
     }
 }
 
-/// One websocket session until `deadline` (unix secs) or error.
-async fn session(ctx: &Ctx, tokens: Vec<String>, deadline: u64) -> Result<()> {
+/// One websocket connection for one round's tokens, until `deadline` (unix secs) or error.
+async fn session(ctx: &Ctx, round: u64, tokens: &[String], deadline: u64) -> Result<()> {
     let (ws, _) = connect_async(WS_URL).await?;
     let (mut tx, mut rx) = ws.split();
     let sub = serde_json::json!({ "assets_ids": tokens, "type": "market" });
     tx.send(Message::Text(sub.to_string().into())).await?;
-    ctx.conn("connected", format!("{} tokens", tokens.len()))
-        .await;
-    tracing::info!("upstream connected, subscribed {} tokens", tokens.len());
+    ctx.conn("connected", format!("round {round}")).await;
+    ctx.mark_ready();
+    tracing::info!("round {round}: connected, {} tokens", tokens.len());
 
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     ping.tick().await;
@@ -302,59 +301,71 @@ async fn session(ctx: &Ctx, tokens: Vec<String>, deadline: u64) -> Result<()> {
     }
 }
 
-pub async fn run(coins: Vec<String>, raw: bool, tx: mpsc::Sender<Ev>, status: SharedStatus) {
-    let ctx = Ctx { tx, status, raw };
-    let http = lookup::client();
+/// Keep one round's connection up (reconnecting on errors) from now until round end + TAIL_SECS.
+async fn round_task(ctx: Ctx, round: u64, tokens: Vec<String>) {
+    let deadline = round + ROUND_SECS + TAIL_SECS;
     let mut backoff = Duration::from_secs(1);
-    let mut current: Option<(u64, Vec<String>)> = None;
-    loop {
-        let start = round_start(now_secs());
-        if current.as_ref().map(|c| c.0) != Some(start) {
-            ctx.status.lock().unwrap().upstream = "looking_up".into();
-            match lookup::lookup_round(&http, &coins, start).await {
-                Ok(markets) => {
-                    tracing::info!(
-                        "round {start}: {}",
-                        markets
-                            .iter()
-                            .map(|m| m.title.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    );
-                    let tokens = markets
-                        .iter()
-                        .flat_map(|m| [m.up_token.clone(), m.down_token.clone()])
-                        .collect();
-                    {
-                        let mut s = ctx.status.lock().unwrap();
-                        s.round_start = Some(start);
-                        s.markets = markets.iter().map(|m| m.slug.clone()).collect();
-                    }
-                    ctx.send(Ev::Round(markets)).await;
-                    current = Some((start, tokens));
-                }
-                Err(e) => {
-                    tracing::error!("lookup failed: {e:#}");
-                    ctx.conn("down", format!("lookup: {e:#}")).await;
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                }
+    while now_secs() < deadline {
+        match session(&ctx, round, &tokens, deadline).await {
+            Ok(()) => break,
+            Err(e) => {
+                tracing::warn!("round {round}: upstream error: {e:#}; reconnecting in {backoff:?}");
+                ctx.conn("down", format!("round {round}: {e:#}")).await;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         }
-        let tokens = current.as_ref().unwrap().1.clone();
-        match session(&ctx, tokens, start + ROUND_SECS).await {
-            Ok(()) => {
-                backoff = Duration::from_secs(1);
-                ctx.conn("rollover", format!("round {start} ended")).await;
+    }
+    ctx.conn("closed", format!("round {round}")).await;
+    tracing::info!("round {round}: closed");
+}
+
+/// Collector: each round gets its own connection, opened LEAD_SECS before the round starts
+/// and closed TAIL_SECS after it ends, so consecutive rounds overlap and there is no gap.
+/// Dropping/aborting this future stops every round connection.
+pub async fn run(coins: Vec<String>, raw: bool, tx: mpsc::Sender<Ev>, ready_file: Option<PathBuf>) {
+    let ctx = Ctx {
+        tx,
+        raw,
+        ready_file,
+        ready: Arc::new(AtomicBool::new(false)),
+    };
+    ctx.conn("startup", env!("CARGO_PKG_VERSION").into()).await;
+    let http = lookup::client();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut next = round_start(now_secs());
+    loop {
+        // Don't spawn rounds that are already over (e.g. after a long lookup outage).
+        if next + ROUND_SECS <= now_secs() {
+            next = round_start(now_secs());
+        }
+        match lookup::lookup_round(&http, &coins, next).await {
+            Ok(markets) => {
+                tracing::info!(
+                    "round {next}: {}",
+                    markets
+                        .iter()
+                        .map(|m| m.slug.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let tokens = markets
+                    .iter()
+                    .flat_map(|m| [m.up_token.clone(), m.down_token.clone()])
+                    .collect();
+                ctx.send(Ev::Round(markets)).await;
+                tasks.spawn(round_task(ctx.clone(), next, tokens));
             }
             Err(e) => {
-                tracing::warn!("upstream error: {e:#}; reconnecting in {backoff:?}");
-                ctx.conn("down", format!("{e:#}")).await;
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                tracing::error!("round {next}: lookup failed, skipping: {e:#}");
+                ctx.conn("down", format!("round {next}: lookup: {e:#}"))
+                    .await;
             }
         }
+        while tasks.try_join_next().is_some() {}
+        next += ROUND_SECS;
+        let wake = next.saturating_sub(LEAD_SECS);
+        tokio::time::sleep(Duration::from_secs(wake.saturating_sub(now_secs()))).await;
     }
 }
 

@@ -10,6 +10,8 @@ service Purplefox {
   rpc Changes(RangeRequest) returns (ChangesReply);
   rpc Book(BookRequest) returns (BookReply);
   rpc Ohlc(OhlcRequest) returns (OhlcReply);
+  // Storage, activity per coin, event rate, collection gaps and a per-round summary.
+  rpc Stats(StatsRequest) returns (StatsReply);
   // Row counts per UTC day for a table (used by `pull` to find what changed).
   rpc ExportDays(ExportDaysRequest) returns (ExportDaysReply);
   // One table-day as a Parquet file, streamed in chunks.
@@ -121,6 +123,7 @@ message Candle {
   double close = 5;
   double volume = 6;
   uint64 trades = 7;
+  string slug = 8; // candles are per round (market)
 }
 message OhlcReply { repeated Candle candles = 1; }
 
@@ -136,3 +139,46 @@ message ExportDayRequest {
   string day = 2;
 }
 message ExportChunk { bytes data = 1; }
+
+message StatsRequest {
+  RangeRequest range = 1;  // default: last 1h
+  uint32 min_gap_secs = 2; // 0 = default (5)
+}
+message TableSize {
+  string table = 1;
+  uint64 rows = 2;
+  uint64 compressed_bytes = 3;
+  uint64 uncompressed_bytes = 4;
+}
+message CoinStats {
+  string coin = 1;
+  uint64 changes = 2;
+  uint64 snapshots = 3;
+  uint64 trades = 4;
+  double volume = 5; // $ (price * shares)
+}
+message Gap {
+  int64 from = 1; // unix ms
+  int64 to = 2;
+}
+message RoundStats {
+  string slug = 1;
+  string coin = 2;
+  int64 round_start = 3; // unix seconds
+  uint64 trades = 4;
+  double volume = 5;
+  optional double up_open = 6;  // first Up trade price
+  optional double up_close = 7; // last Up trade price
+  uint64 changes = 8;
+}
+message StatsReply {
+  int64 from = 1;
+  int64 to = 2;
+  repeated TableSize tables = 3; // whole database
+  repeated CoinStats coins = 4;  // in range
+  double changes_per_sec_1m = 5;
+  double changes_per_sec_avg = 6;
+  uint64 changes_peak_per_sec = 7;
+  repeated Gap gaps = 8;
+  repeated RoundStats rounds = 9;
+}

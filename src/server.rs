@@ -203,6 +203,7 @@ impl Purplefox for Svc {
             candles: rows
                 .into_iter()
                 .map(|c| pb::Candle {
+                    slug: c.slug,
                     ts: c.ts,
                     open: c.open,
                     high: c.high,
@@ -210,6 +211,67 @@ impl Purplefox for Svc {
                     close: c.close,
                     volume: c.volume,
                     trades: c.trades,
+                })
+                .collect(),
+        }))
+    }
+
+    async fn stats(&self, r: Request<pb::StatsRequest>) -> Res<pb::StatsReply> {
+        let r = r.into_inner();
+        let f = filter(&r.range.unwrap_or_default(), HOUR, 200, 5000)?;
+        let min_gap = if r.min_gap_secs == 0 {
+            5
+        } else {
+            r.min_gap_secs as i64
+        };
+        let s = db::stats(&self.ch, &f, min_gap).await.map_err(internal)?;
+        Ok(Response::new(pb::StatsReply {
+            from: f.from,
+            to: f.to,
+            tables: s
+                .tables
+                .into_iter()
+                .map(|t| pb::TableSize {
+                    table: t.table,
+                    rows: t.rows,
+                    compressed_bytes: t.compressed,
+                    uncompressed_bytes: t.uncompressed,
+                })
+                .collect(),
+            coins: s
+                .coins
+                .into_iter()
+                .map(|c| pb::CoinStats {
+                    coin: c.coin,
+                    changes: c.changes,
+                    snapshots: c.snapshots,
+                    trades: c.trades,
+                    volume: c.volume,
+                })
+                .collect(),
+            changes_per_sec_1m: s.rate_1m,
+            changes_per_sec_avg: s.rate_avg,
+            changes_peak_per_sec: s.peak_per_sec,
+            gaps: s
+                .gaps
+                .into_iter()
+                .map(|g| pb::Gap {
+                    from: g.from,
+                    to: g.to,
+                })
+                .collect(),
+            rounds: s
+                .rounds
+                .into_iter()
+                .map(|r| pb::RoundStats {
+                    slug: r.slug,
+                    coin: r.coin,
+                    round_start: r.round_start as i64,
+                    trades: r.trades,
+                    volume: r.volume,
+                    up_open: r.up_open,
+                    up_close: r.up_close,
+                    changes: r.changes,
                 })
                 .collect(),
         }))

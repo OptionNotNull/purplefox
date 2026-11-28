@@ -11,7 +11,13 @@ use crate::collector::Ev;
 use crate::util::{ROUND_SECS, now_ms, price_f, price_key};
 
 /// Ordered migrations. Append only; never edit one that has shipped.
-const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("../migrations/0001_init.sql")),
+    (
+        "0002_book_changes_compression",
+        include_str!("../migrations/0002_book_changes_compression.sql"),
+    ),
+];
 
 #[derive(Clone, Debug)]
 pub struct DbConfig {
@@ -337,7 +343,7 @@ impl Writer {
                     size: e.size,
                     best_bid: e.best_bid,
                     best_ask: e.best_ask,
-                    hash: e.hash.unwrap_or_default(),
+                    hash: String::new(), // not stored (see migration 0002); raw_events keeps it
                     ts: e.ts_ms,
                     recv: e.recv_ms,
                 });
@@ -629,6 +635,7 @@ pub async fn book(
 
 #[derive(Debug, Row, Deserialize, PartialEq)]
 pub struct Candle {
+    pub slug: String,
     pub ts: i64,
     pub open: f64,
     pub high: f64,
@@ -638,18 +645,223 @@ pub struct Candle {
     pub trades: u64,
 }
 
+/// Candles per market (round): each round's Up and Down are separate instruments, so
+/// buckets never mix trades from two rounds. Ordered by round, then time.
 pub async fn ohlc(c: &Client, f: &Filter, interval_secs: u64) -> Result<Vec<Candle>> {
     // Inner query aggregates; outer renames `bucket` to `ts` (avoids alias clash with trades.ts).
     let sql = format!(
-        "SELECT bucket AS ts, open, high, low, close, volume, trades FROM (
-           SELECT toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL {interval_secs} SECOND), 3)) AS bucket,
+        "SELECT slug, bucket AS ts, open, high, low, close, volume, trades FROM (
+           SELECT slug, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL {interval_secs} SECOND), 3)) AS bucket,
                   argMin(price, seq) AS open, max(price) AS high, min(price) AS low,
                   argMax(price, seq) AS close, sum(price * size) AS volume, count() AS trades
-           FROM trades WHERE {} GROUP BY bucket
-         ) ORDER BY ts",
+           FROM trades WHERE {} GROUP BY slug, bucket
+         ) ORDER BY slug, ts",
         f.clause("ts")
     );
     Ok(f.bind(c.query(&sql)).fetch_all().await?)
+}
+
+// ---------------------------------------------------------------- stats
+
+#[derive(Debug, Row, Deserialize)]
+pub struct TableSize {
+    pub table: String,
+    pub rows: u64,
+    pub compressed: u64,
+    pub uncompressed: u64,
+}
+
+/// On-disk size per table (active parts only).
+pub async fn table_sizes(c: &Client) -> Result<Vec<TableSize>> {
+    Ok(c.query(
+        "SELECT table, sum(rows) AS rows, sum(data_compressed_bytes) AS compressed,
+                sum(data_uncompressed_bytes) AS uncompressed
+         FROM system.parts WHERE active AND database = currentDatabase()
+         GROUP BY table ORDER BY compressed DESC",
+    )
+    .fetch_all()
+    .await?)
+}
+
+#[derive(Debug, Default)]
+pub struct CoinStats {
+    pub coin: String,
+    pub changes: u64,
+    pub snapshots: u64,
+    pub trades: u64,
+    pub volume: f64,
+}
+
+#[derive(Row, Deserialize)]
+struct CoinCount {
+    coin: String,
+    n: u64,
+    volume: f64,
+}
+
+/// Activity per coin over [from, to) by receive time.
+pub async fn coin_stats(c: &Client, from: i64, to: i64) -> Result<Vec<CoinStats>> {
+    let w = "recv >= fromUnixTimestamp64Milli(toInt64(?)) AND recv < fromUnixTimestamp64Milli(toInt64(?))";
+    let q = |table: &str, vol: &str| {
+        format!(
+            "SELECT coin, count() AS n, toFloat64({vol}) AS volume FROM {table} WHERE {w} GROUP BY coin"
+        )
+    };
+    let get = |sql: String| async move {
+        c.query(&sql)
+            .bind(from)
+            .bind(to)
+            .fetch_all::<CoinCount>()
+            .await
+    };
+    let mut by: BTreeMap<String, CoinStats> = BTreeMap::new();
+    let mut entry = |coin: String| {
+        let e = by.entry(coin.clone()).or_default();
+        e.coin = coin;
+    };
+    let changes = get(q("book_changes", "0")).await?;
+    let snaps = get(q("book_snapshots", "0")).await?;
+    let trades = get(q("trades", "sum(price * size)")).await?;
+    for r in changes.iter().chain(&snaps).chain(&trades) {
+        entry(r.coin.clone());
+    }
+    for r in changes {
+        by.get_mut(&r.coin).unwrap().changes = r.n;
+    }
+    for r in snaps {
+        by.get_mut(&r.coin).unwrap().snapshots = r.n;
+    }
+    for r in trades {
+        let e = by.get_mut(&r.coin).unwrap();
+        e.trades = r.n;
+        e.volume = r.volume;
+    }
+    Ok(by.into_values().collect())
+}
+
+#[derive(Row, Deserialize)]
+struct SecondCount {
+    sec: i64,
+    n: u64,
+}
+
+/// Seconds in [from, to) that had book changes, as (unix second, events).
+/// One row per active second, so a day is at most 86,400 rows.
+async fn active_seconds(c: &Client, from: i64, to: i64) -> Result<Vec<SecondCount>> {
+    Ok(c.query(
+        "SELECT toInt64(toUnixTimestamp(recv)) AS sec, count() AS n FROM book_changes
+         WHERE recv >= fromUnixTimestamp64Milli(toInt64(?)) AND recv < fromUnixTimestamp64Milli(toInt64(?))
+         GROUP BY sec ORDER BY sec",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all()
+    .await?)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Gap {
+    pub from: i64, // unix ms, last event before the gap
+    pub to: i64,   // unix ms, first event after it
+}
+
+/// Stretches of at least `min_secs` with no book changes at all (every coin silent).
+/// BTC alone updates many times a second, so a multi-second silence means we missed data.
+fn find_gaps(secs: &[i64], from_ms: i64, to_ms: i64, min_secs: i64) -> Vec<Gap> {
+    let mut out = Vec::new();
+    let mut prev = from_ms / 1000 - 1; // count a silent start as a gap too
+    for &s in secs.iter().chain(std::iter::once(&(to_ms / 1000))) {
+        if s - prev > min_secs {
+            out.push(Gap {
+                from: (prev + 1) * 1000,
+                to: s * 1000,
+            });
+        }
+        prev = s;
+    }
+    out
+}
+
+#[derive(Debug, Row, Deserialize)]
+pub struct RoundStats {
+    pub slug: String,
+    pub coin: String,
+    pub round_start: u32,
+    pub trades: u64,
+    pub volume: f64,
+    pub up_open: Option<f64>,
+    pub up_close: Option<f64>,
+    pub changes: u64,
+}
+
+/// Per-round summary for markets overlapping [from, to).
+pub async fn round_stats(c: &Client, f: &Filter) -> Result<Vec<RoundStats>> {
+    let mut sql = String::from(
+        "SELECT m.slug AS slug, m.coin AS coin, m.round_start AS round_start,
+                ifNull(t.trades, 0) AS trades, ifNull(t.volume, 0) AS volume, t.up_open, t.up_close,
+                ifNull(ch.changes, 0) AS changes
+         FROM (SELECT slug, coin, toUInt32(round_start) AS round_start FROM markets FINAL
+               WHERE toInt64(toUnixTimestamp(round_end)) * 1000 > ? AND toInt64(toUnixTimestamp(round_start)) * 1000 < ?",
+    );
+    if f.coin.is_some() {
+        sql += " AND coin = ?";
+    }
+    sql += ") AS m
+         LEFT JOIN (SELECT slug, count() AS trades, sum(price * size) AS volume,
+                           argMinIf(price, seq, outcome = 'up') AS up_open0, countIf(outcome = 'up') AS up_n,
+                           if(up_n > 0, up_open0, NULL) AS up_open,
+                           if(up_n > 0, argMaxIf(price, seq, outcome = 'up'), NULL) AS up_close
+                    FROM trades GROUP BY slug) AS t ON t.slug = m.slug
+         LEFT JOIN (SELECT slug, count() AS changes FROM book_changes GROUP BY slug) AS ch ON ch.slug = m.slug
+         ORDER BY m.round_start DESC, m.coin LIMIT ?
+         SETTINGS join_use_nulls = 1";
+    let mut q = c.query(&sql).bind(f.from).bind(f.to);
+    if let Some(coin) = &f.coin {
+        q = q.bind(coin);
+    }
+    Ok(q.bind(f.limit).fetch_all().await?)
+}
+
+pub struct Stats {
+    pub tables: Vec<TableSize>,
+    pub coins: Vec<CoinStats>,
+    /// Book changes in the last 60s / per second over the window.
+    pub rate_1m: f64,
+    pub rate_avg: f64,
+    pub peak_per_sec: u64,
+    pub gaps: Vec<Gap>,
+    pub rounds: Vec<RoundStats>,
+}
+
+pub async fn stats(c: &Client, f: &Filter, min_gap_secs: i64) -> Result<Stats> {
+    let secs = active_seconds(c, f.from, f.to).await?;
+    let now_s = now_ms() / 1000;
+    let last_min: u64 = secs
+        .iter()
+        .filter(|s| s.sec >= now_s - 60)
+        .map(|s| s.n)
+        .sum();
+    let total: u64 = secs.iter().map(|s| s.n).sum();
+    // Average over the span we actually cover (from the first event), not the whole window.
+    let span = secs
+        .first()
+        .map_or(1, |s| ((f.to.min(now_ms()) / 1000) - s.sec).max(1));
+    let first = secs.first().map_or(f.from, |s| s.sec * 1000);
+    let gaps = find_gaps(
+        &secs.iter().map(|s| s.sec).collect::<Vec<_>>(),
+        first,
+        f.to.min(now_ms()),
+        min_gap_secs,
+    );
+    Ok(Stats {
+        tables: table_sizes(c).await?,
+        coins: coin_stats(c, f.from, f.to).await?,
+        rate_1m: last_min as f64 / 60.0,
+        rate_avg: total as f64 / span as f64,
+        peak_per_sec: secs.iter().map(|s| s.n).max().unwrap_or(0),
+        gaps,
+        rounds: round_stats(c, f).await?,
+    })
 }
 
 pub async fn connections(c: &Client, limit: u64) -> Result<Vec<ConnRow>> {
@@ -783,6 +995,28 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s[0].starts_with("CREATE TABLE a"));
         assert_eq!(statements(MIGRATIONS[0].1).len(), 6);
+    }
+
+    #[test]
+    fn gaps_between_active_seconds() {
+        // active at 100,101,102, silent 103..=109, active 110; window ends at 112.
+        let g = find_gaps(&[100, 101, 102, 110], 100_000, 112_000, 5);
+        assert_eq!(
+            g,
+            vec![Gap {
+                from: 103_000,
+                to: 110_000
+            }]
+        );
+        assert!(find_gaps(&[100, 101, 102, 110], 100_000, 112_000, 8).is_empty());
+        // silent tail up to the end of the window counts
+        assert_eq!(
+            find_gaps(&[100], 100_000, 110_000, 5),
+            vec![Gap {
+                from: 101_000,
+                to: 110_000
+            }]
+        );
     }
 
     #[test]

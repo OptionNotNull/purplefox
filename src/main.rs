@@ -168,6 +168,16 @@ enum Cmd {
         #[arg(long, short, default_value = "1m")]
         interval: String,
     },
+    /// Storage, activity per coin, event rate, collection gaps and a per-round summary
+    Stats {
+        #[command(flatten)]
+        remote: Remote,
+        #[command(flatten)]
+        range: Range,
+        /// Report silences (no book changes at all) at least this long, in seconds
+        #[arg(long, default_value_t = 5)]
+        min_gap: u32,
+    },
     /// Mirror server data into local Parquet files (incremental), for replay / ML
     Pull {
         #[command(flatten)]
@@ -376,6 +386,122 @@ async fn run_api(cfg: db::DbConfig, a: ApiOpts, stop: watch::Receiver<bool>) -> 
     Ok(())
 }
 
+/// `btc-updown-5m-1795890300` -> `btc 18:25` (round start, UTC).
+fn round_label(slug: &str) -> String {
+    let start = slug.rsplit('-').next().and_then(|t| t.parse::<i64>().ok());
+    let coin = slug.split('-').next().unwrap_or(slug);
+    match start {
+        Some(t) => format!("{coin} {}", &time(t * 1000)[11..16]),
+        None => slug.to_string(),
+    }
+}
+
+fn mb(b: u64) -> String {
+    format!("{:.1}", b as f64 / 1e6)
+}
+
+fn print_stats(v: &pb::StatsReply) {
+    let span_h = (v.to - v.from) as f64 / 3.6e6;
+    println!(
+        "window       {} .. {} ({span_h:.1}h)",
+        time(v.from),
+        time(v.to)
+    );
+    println!(
+        "book changes {:.0}/s last minute, {:.0}/s average, {}/s peak",
+        v.changes_per_sec_1m, v.changes_per_sec_avg, v.changes_peak_per_sec
+    );
+
+    println!("\nSTORAGE (whole database)");
+    let total: u64 = v.tables.iter().map(|t| t.compressed_bytes).sum();
+    table(
+        &["table", "rows", "disk MB", "raw MB", "ratio"],
+        v.tables
+            .iter()
+            .map(|t| {
+                vec![
+                    t.table.clone(),
+                    t.rows.to_string(),
+                    mb(t.compressed_bytes),
+                    mb(t.uncompressed_bytes),
+                    format!(
+                        "{:.1}x",
+                        t.uncompressed_bytes as f64 / t.compressed_bytes.max(1) as f64
+                    ),
+                ]
+            })
+            .chain(std::iter::once(vec![
+                "total".into(),
+                String::new(),
+                mb(total),
+                String::new(),
+                String::new(),
+            ]))
+            .collect(),
+    );
+
+    println!("\nACTIVITY BY COIN (in window)");
+    table(
+        &["coin", "book changes", "snapshots", "trades", "volume $"],
+        v.coins
+            .iter()
+            .map(|c| {
+                vec![
+                    c.coin.clone(),
+                    c.changes.to_string(),
+                    c.snapshots.to_string(),
+                    c.trades.to_string(),
+                    n2(c.volume),
+                ]
+            })
+            .collect(),
+    );
+
+    println!("\nGAPS (no book changes for any coin)");
+    if v.gaps.is_empty() {
+        println!("none");
+    } else {
+        table(
+            &["from", "to", "seconds"],
+            v.gaps
+                .iter()
+                .map(|g| {
+                    vec![
+                        time(g.from),
+                        time(g.to),
+                        format!("{:.0}", (g.to - g.from) as f64 / 1000.0),
+                    ]
+                })
+                .collect(),
+        );
+    }
+
+    println!("\nROUNDS");
+    table(
+        &[
+            "round",
+            "trades",
+            "volume $",
+            "up open",
+            "up close",
+            "book changes",
+        ],
+        v.rounds
+            .iter()
+            .map(|r| {
+                vec![
+                    round_label(&r.slug),
+                    r.trades.to_string(),
+                    n2(r.volume),
+                    opt_cents(r.up_open),
+                    opt_cents(r.up_close),
+                    r.changes.to_string(),
+                ]
+            })
+            .collect(),
+    );
+}
+
 async fn query(cmd: Cmd) -> Result<()> {
     let r = match &cmd {
         Cmd::Status(r) => r.clone(),
@@ -384,6 +510,7 @@ async fn query(cmd: Cmd) -> Result<()> {
         | Cmd::Changes { remote, .. }
         | Cmd::Book { remote, .. }
         | Cmd::Ohlc { remote, .. }
+        | Cmd::Stats { remote, .. }
         | Cmd::Pull { remote, .. } => remote.clone(),
         _ => unreachable!(),
     };
@@ -524,11 +651,14 @@ async fn query(cmd: Cmd) -> Result<()> {
                 return print_json(&v.candles);
             }
             table(
-                &["time", "open", "high", "low", "close", "volume $", "trades"],
+                &[
+                    "round", "time", "open", "high", "low", "close", "volume $", "trades",
+                ],
                 v.candles
                     .iter()
                     .map(|c| {
                         vec![
+                            round_label(&c.slug),
                             time(c.ts),
                             cents(c.open),
                             cents(c.high),
@@ -540,6 +670,19 @@ async fn query(cmd: Cmd) -> Result<()> {
                     })
                     .collect(),
             );
+        }
+        Cmd::Stats { range, min_gap, .. } => {
+            let v = cl
+                .stats(pb::StatsRequest {
+                    range: Some(range.pb()),
+                    min_gap_secs: min_gap,
+                })
+                .await?
+                .into_inner();
+            if r.json {
+                return print_json(&v);
+            }
+            print_stats(&v);
         }
         Cmd::Pull {
             out, raw, tables, ..

@@ -60,7 +60,6 @@ pub struct ChangeEv {
     pub size: f64,
     pub best_bid: Option<f64>,
     pub best_ask: Option<f64>,
-    pub hash: Option<String>,
 }
 
 #[derive(Debug)]
@@ -101,8 +100,6 @@ struct RawChange {
     price: String,
     size: String,
     side: String,
-    #[serde(default)]
-    hash: Option<String>,
     #[serde(default)]
     best_bid: Option<String>,
     #[serde(default)]
@@ -182,7 +179,6 @@ pub fn parse_event(ev: &Value, recv_ms: i64) -> Vec<Ev> {
                             size: num(&c.size),
                             best_bid: opt_price(&c.best_bid),
                             best_ask: opt_price(&c.best_ask),
-                            hash: c.hash,
                             asset_id: c.asset_id,
                         })
                     })

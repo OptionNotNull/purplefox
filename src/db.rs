@@ -671,7 +671,8 @@ pub struct CollectorStatus {
 
 pub async fn collector_status(c: &Client) -> Result<CollectorStatus> {
     let last: Option<ConnRow> = c
-        .query("SELECT ?fields FROM connections ORDER BY ts DESC LIMIT 1")
+        // A round's connection "closed" is routine (the next round is already connected); skip it.
+        .query("SELECT ?fields FROM connections WHERE state != 'closed' ORDER BY ts DESC LIMIT 1")
         .fetch_optional()
         .await?;
     let now = now_ms() / 1000;

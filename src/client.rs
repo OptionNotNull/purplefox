@@ -50,6 +50,37 @@ pub async fn connect(host: &str, token: Option<&str>) -> Result<Grpc> {
         .max_decoding_message_size(256 << 20))
 }
 
+// ---------------------------------------------------------------- config file
+
+/// CLI defaults from `~/.purplefox.json` (or `$PURPLEFOX_CONFIG`):
+/// `{"host": "https://purplefox.estradax.com", "token": "..."}`.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub host: Option<String>,
+    pub token: Option<String>,
+}
+
+impl Config {
+    pub fn path() -> Option<std::path::PathBuf> {
+        std::env::var_os("PURPLEFOX_CONFIG")
+            .map(Into::into)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".purplefox.json")))
+    }
+
+    /// Missing file = empty config; a file that exists but doesn't parse is an error.
+    pub fn load() -> Result<Self> {
+        let Some(p) = Self::path() else {
+            return Ok(Self::default());
+        };
+        match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("parse {}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- output
 
 pub fn print_json<T: Serialize>(v: &T) -> Result<()> {

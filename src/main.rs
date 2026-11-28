@@ -33,13 +33,9 @@ struct Cli {
 #[derive(Args, Clone)]
 struct Remote {
     /// Server address, e.g. localhost:8000 or https://fox.example.com
-    #[arg(
-        long,
-        env = "PURPLEFOX_HOST",
-        default_value = "localhost:8000",
-        global = true
-    )]
-    host: String,
+    /// [default: from ~/.purplefox.json, else localhost:8000]
+    #[arg(long, env = "PURPLEFOX_HOST", global = true)]
+    host: Option<String>,
     /// Bearer token (must match the server's PURPLEFOX_TOKEN)
     #[arg(long, env = "PURPLEFOX_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
@@ -391,7 +387,15 @@ async fn query(cmd: Cmd) -> Result<()> {
         | Cmd::Pull { remote, .. } => remote.clone(),
         _ => unreachable!(),
     };
-    let mut cl = client::connect(&r.host, r.token.as_deref()).await?;
+    // Flags and env win; ~/.purplefox.json fills in the rest.
+    let file = client::Config::load()?;
+    let host = r
+        .host
+        .clone()
+        .or(file.host)
+        .unwrap_or_else(|| "localhost:8000".into());
+    let token = r.token.clone().or(file.token);
+    let mut cl = client::connect(&host, token.as_deref()).await?;
     match cmd {
         Cmd::Status(_) => {
             let v = cl.status(pb::StatusRequest {}).await?.into_inner();

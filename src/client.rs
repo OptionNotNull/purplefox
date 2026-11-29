@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tonic::codec::CompressionEncoding;
@@ -196,7 +196,7 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
 
     let mp = MultiProgress::new();
     let total_rows: u64 = plan.iter().map(|(_, d)| d.rows).sum();
-    let overall = mp.add(ProgressBar::new(plan.len() as u64));
+    let overall = mp.add(ProgressBar::new(plan.len() as u64).with_finish(ProgressFinish::AndLeave));
     overall.set_style(
         ProgressStyle::with_template(
             "{prefix:>5} [{bar:30.cyan/blue}] {pos}/{len} files  {msg}  elapsed {elapsed}",
@@ -205,16 +205,22 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
     );
     overall.set_prefix("total");
     overall.set_message(format!("{total_rows} rows"));
+    overall.enable_steady_tick(Duration::from_millis(500));
     let day_style = ProgressStyle::with_template(
         "{spinner:.green} {prefix:<26} {msg:>14} rows  {bytes:>10} {bytes_per_sec:>12}  {elapsed}",
-    )?;
+    )?
+    .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓");
 
     for (table, d) in plan {
         let dir = out.join(table);
         tokio::fs::create_dir_all(&dir).await?;
         let file = dir.join(format!("{}.parquet", d.day));
         let tmp = dir.join(format!(".{}.parquet.part", d.day));
-        let bar = mp.insert_before(&overall, ProgressBar::no_length());
+        // Abandon (not clear) on drop so a failed file's line stays visible above the error.
+        let bar = mp.insert_before(
+            &overall,
+            ProgressBar::no_length().with_finish(ProgressFinish::Abandon),
+        );
         bar.set_style(day_style.clone());
         bar.set_prefix(format!("{table}/{}", d.day));
         bar.set_message(d.rows.to_string());
@@ -244,6 +250,6 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
         tokio::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?).await?;
     }
     overall.finish();
-    eprintln!("pulled into {}", out.display());
+    mp.suspend(|| eprintln!("\npulled into {}", out.display()));
     Ok(())
 }

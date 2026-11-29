@@ -7,6 +7,7 @@ use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use crate::db::{self, Filter};
 use crate::pb::{self, purplefox_server::Purplefox};
+use crate::replay;
 use crate::util::{now_ms, parse_time};
 
 pub struct Svc {
@@ -63,6 +64,29 @@ fn market_pb(m: db::MarketRow) -> pb::Market {
         round_end: m.round_end as i64,
         up_token: m.up_token,
         down_token: m.down_token,
+    }
+}
+
+fn trade_pb(t: db::TradeRow) -> pb::Trade {
+    pb::Trade {
+        seq: t.seq,
+        coin: t.coin,
+        slug: t.slug,
+        outcome: t.outcome,
+        side: t.taker_side,
+        price: t.price,
+        size: t.size,
+        ts: t.ts,
+    }
+}
+
+fn frame_pb(coin: &str, f: replay::Frame) -> pb::Frame {
+    let b = book_pb(f.book);
+    pb::Frame {
+        coin: coin.to_string(),
+        ts: f.ts,
+        bids: b.bids,
+        asks: b.asks,
     }
 }
 
@@ -312,6 +336,141 @@ impl Purplefox for Svc {
                 if tx.send(item).await.is_err() || stop {
                     return;
                 }
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+
+    async fn rounds(&self, r: Request<pb::RoundsRequest>) -> Res<pb::RoundsReply> {
+        let r = r.into_inner();
+        let range = pb::RangeRequest {
+            from: r.from,
+            to: r.to,
+            ..Default::default()
+        };
+        let f = filter(&range, 24 * HOUR, 0, 0)?;
+        let limit = r.limit.map_or(100, |l| l.clamp(1, 2000)) as u64;
+        let coin = r.coin.map(|c| c.to_ascii_lowercase());
+        let rows = replay::rounds(&self.ch, f.from, f.to, coin.as_deref(), limit)
+            .await
+            .map_err(internal)?;
+        let now = now_ms();
+        let mut rounds: Vec<pb::Round> = Vec::new();
+        for row in rows {
+            let start = row.round_start as i64;
+            if rounds.last().is_none_or(|x| x.round_start != start) {
+                rounds.push(pb::Round {
+                    round_start: start,
+                    round_end: row.round_end as i64,
+                    ended: row.round_end as i64 * 1000 + replay::POST_MS < now,
+                    coins: vec![],
+                });
+            }
+            rounds.last_mut().unwrap().coins.push(pb::RoundCoin {
+                result: replay::result_of(row.up_close).map(String::from),
+                coin: row.coin,
+                slug: row.slug,
+                up_open: row.up_open,
+                up_close: row.up_close,
+                volume: row.volume,
+                trades: row.trades,
+            });
+        }
+        Ok(Response::new(pb::RoundsReply { rounds }))
+    }
+
+    type ReplayStream = Pin<Box<dyn Stream<Item = Result<pb::ReplayChunk, Status>> + Send>>;
+
+    async fn replay(&self, r: Request<pb::ReplayRequest>) -> Res<Self::ReplayStream> {
+        let r = r.into_inner();
+        let step = if r.step_ms == 0 {
+            100
+        } else {
+            r.step_ms as i64
+        };
+        let depth = if r.depth == 0 { 12 } else { r.depth as usize };
+        let chunk = if r.chunk_ms == 0 {
+            2000
+        } else {
+            r.chunk_ms as i64
+        };
+        if step < 20 {
+            return Err(Status::invalid_argument("step_ms must be >= 20"));
+        }
+        if depth > 50 {
+            return Err(Status::invalid_argument("depth must be <= 50"));
+        }
+        if !(step..=60_000).contains(&chunk) {
+            return Err(Status::invalid_argument(
+                "chunk_ms must be in step_ms..=60000",
+            ));
+        }
+        let coins: Vec<String> = r.coins.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let markets = replay::round_markets(&self.ch, r.round_start, &coins)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        if markets.is_empty() {
+            return Err(Status::not_found(format!(
+                "no recorded markets for round {}",
+                r.round_start
+            )));
+        }
+        let start = r.round_start * 1000;
+        let end = start + crate::util::ROUND_SECS as i64 * 1000;
+        let to = r.to_ms.unwrap_or(end).min(end + replay::POST_MS);
+        let from = r.from_ms.unwrap_or(start);
+        if from < start - replay::PRE_MS || from >= to {
+            return Err(Status::invalid_argument(
+                "from_ms must be in round_start - 60s .. to_ms",
+            ));
+        }
+        let ch = self.ch.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let run = async {
+                // Open every coin's query at once: each sorts its rows before the first one arrives.
+                let mut coins = futures_util::future::try_join_all(
+                    markets
+                        .iter()
+                        .map(|m| replay::CoinReplay::open(&ch, m, from, to, step, depth)),
+                )
+                .await?;
+                let slugs: Vec<String> = markets.iter().map(|m| m.slug.clone()).collect();
+                let mut trades = replay::Trades::open(&ch, &slugs, from, to)?;
+                let mut t0 = from;
+                while t0 < to {
+                    let t1 = (t0 + chunk).min(to);
+                    let mut frames = Vec::new();
+                    for c in &mut coins {
+                        for f in c.advance(t1).await? {
+                            frames.push(frame_pb(&c.coin, f));
+                        }
+                    }
+                    frames.sort_by(|a, b| (a.ts, &a.coin).cmp(&(b.ts, &b.coin)));
+                    let trades = trades
+                        .advance(t1)
+                        .await?
+                        .into_iter()
+                        .map(trade_pb)
+                        .collect();
+                    let msg = pb::ReplayChunk {
+                        from: t0,
+                        to: t1,
+                        frames,
+                        trades,
+                    };
+                    if tx.send(Ok(msg)).await.is_err() {
+                        return Ok(()); // client went away
+                    }
+                    t0 = t1;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = run.await {
+                tracing::error!("replay: {e:#}");
+                let _ = tx.send(Err(Status::internal(format!("{e:#}")))).await;
             }
         });
         Ok(Response::new(Box::pin(

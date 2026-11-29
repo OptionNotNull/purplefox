@@ -524,7 +524,7 @@ pub async fn changes(c: &Client, f: &Filter) -> Result<Vec<ChangeRow>> {
     Ok(f.bind(c.query(&sql)).bind(f.limit).fetch_all().await?)
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Book {
     /// (price, size), best first
     pub bids: Vec<(f64, f64)>,

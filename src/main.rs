@@ -2,6 +2,7 @@ mod client;
 mod collector;
 mod db;
 mod lookup;
+mod replay;
 mod server;
 mod util;
 
@@ -177,6 +178,30 @@ enum Cmd {
         /// Report silences (no book changes at all) at least this long, in seconds
         #[arg(long, default_value_t = 5)]
         min_gap: u32,
+    },
+    /// Rounds (5m slots) with a per-coin summary and a winner proxy, newest first
+    Rounds {
+        #[command(flatten)]
+        remote: Remote,
+        #[command(flatten)]
+        range: Range,
+    },
+    /// Replay a round as downsampled Up-book frames + trades (prints a summary; --json for every chunk)
+    Replay {
+        #[command(flatten)]
+        remote: Remote,
+        /// Round start: unix seconds, RFC3339 or relative like 10m (rounded down to the 5m slot)
+        round: String,
+        /// Coins (comma separated, default all)
+        #[arg(long, value_delimiter = ',')]
+        coins: Vec<String>,
+        /// Seek: start at this time (unix ms or RFC3339)
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        step_ms: u32,
+        #[arg(long, default_value_t = 12)]
+        depth: u32,
     },
     /// Mirror server data into local Parquet files (incremental), for replay / ML
     Pull {
@@ -522,6 +547,8 @@ async fn query(cmd: Cmd) -> Result<()> {
         | Cmd::Book { remote, .. }
         | Cmd::Ohlc { remote, .. }
         | Cmd::Stats { remote, .. }
+        | Cmd::Rounds { remote, .. }
+        | Cmd::Replay { remote, .. }
         | Cmd::Pull { remote, .. } => remote.clone(),
         _ => unreachable!(),
     };
@@ -694,6 +721,118 @@ async fn query(cmd: Cmd) -> Result<()> {
                 return print_json(&v);
             }
             print_stats(&v);
+        }
+        Cmd::Rounds { range, .. } => {
+            let v = cl
+                .rounds(pb::RoundsRequest {
+                    from: range.from.clone(),
+                    to: range.to.clone(),
+                    coin: range.coin.clone(),
+                    limit: range.limit,
+                })
+                .await?
+                .into_inner();
+            if r.json {
+                return print_json(&v.rounds);
+            }
+            let mut rows = Vec::new();
+            for rd in &v.rounds {
+                for c in &rd.coins {
+                    rows.push(vec![
+                        time(rd.round_start * 1000),
+                        c.coin.clone(),
+                        c.result
+                            .clone()
+                            .unwrap_or_else(|| if rd.ended { "?".into() } else { "live".into() }),
+                        opt_cents(c.up_open),
+                        opt_cents(c.up_close),
+                        c.trades.to_string(),
+                        n2(c.volume),
+                    ]);
+                }
+            }
+            table(
+                &[
+                    "round", "coin", "result", "up open", "up close", "trades", "volume $",
+                ],
+                rows,
+            );
+        }
+        Cmd::Replay {
+            round,
+            coins,
+            from,
+            step_ms,
+            depth,
+            ..
+        } => {
+            let at = util::parse_time(&round)?;
+            let round_start = (at / 1000) - (at / 1000).rem_euclid(util::ROUND_SECS as i64);
+            let from_ms = from.as_deref().map(util::parse_time).transpose()?;
+            let t = std::time::Instant::now();
+            let mut stream = cl
+                .replay(pb::ReplayRequest {
+                    round_start,
+                    coins,
+                    from_ms,
+                    to_ms: None,
+                    step_ms,
+                    depth,
+                    chunk_ms: 0,
+                })
+                .await?
+                .into_inner();
+            let (mut chunks, mut bytes, mut trades) = (0u64, 0usize, 0usize);
+            let mut first_chunk = None;
+            let mut per_coin: std::collections::BTreeMap<
+                String,
+                (usize, Option<pb::Frame>, Option<pb::Frame>),
+            > = Default::default();
+            while let Some(c) = stream.message().await? {
+                if first_chunk.is_none() {
+                    first_chunk = Some(t.elapsed());
+                }
+                if r.json {
+                    println!("{}", serde_json::to_string(&c)?);
+                }
+                chunks += 1;
+                bytes += prost::Message::encoded_len(&c);
+                trades += c.trades.len();
+                for f in c.frames {
+                    let e = per_coin.entry(f.coin.clone()).or_default();
+                    e.0 += 1;
+                    if e.1.is_none() {
+                        e.1 = Some(f.clone());
+                    }
+                    e.2 = Some(f);
+                }
+            }
+            if r.json {
+                return Ok(());
+            }
+            let best = |f: &Option<pb::Frame>| {
+                f.as_ref().map_or("-".into(), |f| {
+                    format!(
+                        "{} / {}",
+                        f.bids.first().map_or("-".into(), |l| cents(l.price)),
+                        f.asks.first().map_or("-".into(), |l| cents(l.price))
+                    )
+                })
+            };
+            println!(
+                "round {}  chunks {chunks}  trades {trades}  {:.2} MB (uncompressed)  first chunk {:.2}s  total {:.2}s",
+                time(round_start * 1000),
+                bytes as f64 / 1e6,
+                first_chunk.unwrap_or_default().as_secs_f64(),
+                t.elapsed().as_secs_f64()
+            );
+            table(
+                &["coin", "frames", "first bid/ask", "last bid/ask"],
+                per_coin
+                    .iter()
+                    .map(|(c, (n, a, b))| vec![c.clone(), n.to_string(), best(a), best(b)])
+                    .collect(),
+            );
         }
         Cmd::Pull {
             out, raw, tables, ..

@@ -16,6 +16,10 @@ service Purplefox {
   rpc ExportDays(ExportDaysRequest) returns (ExportDaysReply);
   // One table-day as a Parquet file, streamed in chunks.
   rpc ExportDay(ExportDayRequest) returns (stream ExportChunk);
+  // Rounds (5m slots) with a per-coin summary, newest first.
+  rpc Rounds(RoundsRequest) returns (RoundsReply);
+  // Replay one round for several coins as downsampled Up-book frames plus every trade, in round-time chunks.
+  rpc Replay(ReplayRequest) returns (stream ReplayChunk);
 }
 
 message StatusRequest {}
@@ -181,4 +185,55 @@ message StatsReply {
   uint64 changes_peak_per_sec = 7;
   repeated Gap gaps = 8;
   repeated RoundStats rounds = 9;
+}
+
+// ---- replay
+
+message RoundsRequest {
+  optional string from = 1; // like RangeRequest (default: last 24h)
+  optional string to = 2;
+  optional string coin = 3;
+  optional int64 limit = 4; // rounds, default 100, max 2000
+}
+message RoundCoin {
+  string coin = 1;
+  string slug = 2;
+  optional double up_open = 3;  // first Up trade price
+  optional double up_close = 4; // last Up trade price
+  // "up" | "down" when the last Up trade is >= 0.9 / <= 0.1 (a proxy, not Polymarket's resolution); else unset.
+  optional string result = 5;
+  double volume = 6; // $ (price * shares), both outcomes
+  uint64 trades = 7;
+}
+message Round {
+  int64 round_start = 1; // unix seconds
+  int64 round_end = 2;
+  bool ended = 3; // round_end + 15s is in the past: data is final
+  repeated RoundCoin coins = 4;
+}
+message RoundsReply { repeated Round rounds = 1; }
+
+message ReplayRequest {
+  int64 round_start = 1;      // unix seconds (multiple of 300)
+  repeated string coins = 2;  // default: every coin recorded for the round
+  optional int64 from_ms = 3; // seek; default round_start. Allowed: round_start - 60s .. to_ms
+  optional int64 to_ms = 4;   // default round_end; capped at round_end + 15s
+  uint32 step_ms = 5;         // frame interval, 0 = 100; min 20
+  uint32 depth = 6;           // levels per side, 0 = 12; max 50
+  uint32 chunk_ms = 7;        // round time per chunk, 0 = 2000; step_ms..60000
+}
+// The Up book as of `ts` (every event with ts <= frame ts applied). Down mirrors it approximately
+// (down bid = 1 - up ask); it is not sent.
+message Frame {
+  string coin = 1;
+  int64 ts = 2;
+  repeated Level bids = 3; // best first; empty = no bids
+  repeated Level asks = 4; // best first; empty = no asks
+}
+// Chunks cover [from, to) back to back. Frames are ordered by ts then coin; trades (both outcomes) by ts.
+message ReplayChunk {
+  int64 from = 1;
+  int64 to = 2;
+  repeated Frame frames = 3;
+  repeated Trade trades = 4;
 }

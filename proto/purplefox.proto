@@ -131,16 +131,24 @@ message Candle {
 }
 message OhlcReply { repeated Candle candles = 1; }
 
-message ExportDaysRequest { string table = 1; }
+message ExportDaysRequest {
+  string table = 1;
+  // One count per UTC hour instead of per day. For tables with a market (book_*, trades, markets) an hour is the
+  // rounds that start in it (all their rows, pre-open to close); otherwise rows whose time falls in it.
+  bool hourly = 2;
+  optional int64 since = 3; // hourly only: just hours >= this (unix seconds); default all
+}
 message DayCount {
   string day = 1; // YYYY-MM-DD (UTC)
   uint64 rows = 2;
+  optional uint32 hour = 3; // 0..23, set when hourly
 }
 message ExportDaysReply { repeated DayCount days = 1; }
 
 message ExportDayRequest {
   string table = 1;
   string day = 2;
+  optional uint32 hour = 3; // only this UTC hour of the day (same meaning as ExportDaysRequest.hourly)
 }
 message ExportChunk { bytes data = 1; }
 

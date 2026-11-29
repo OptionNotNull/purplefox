@@ -302,17 +302,21 @@ impl Purplefox for Svc {
     }
 
     async fn export_days(&self, r: Request<pb::ExportDaysRequest>) -> Res<pb::ExportDaysReply> {
-        let t = r.into_inner().table;
+        let r = r.into_inner();
+        let t = r.table;
         if db::day_col(&t).is_none() {
             return Err(Status::not_found(format!("unknown table {t}")));
         }
-        let days = db::export_days(&self.ch, &t).await.map_err(internal)?;
+        let days = db::export_days(&self.ch, &t, r.hourly, r.since)
+            .await
+            .map_err(internal)?;
         Ok(Response::new(pb::ExportDaysReply {
             days: days
                 .into_iter()
                 .map(|d| pb::DayCount {
                     day: d.day,
                     rows: d.rows,
+                    hour: d.hour.map(u32::from),
                 })
                 .collect(),
         }))
@@ -322,7 +326,7 @@ impl Purplefox for Svc {
 
     async fn export_day(&self, r: Request<pb::ExportDayRequest>) -> Res<Self::ExportDayStream> {
         let r = r.into_inner();
-        let mut cur = db::export_day(&self.ch, &r.table, &r.day)
+        let mut cur = db::export_day(&self.ch, &r.table, &r.day, r.hour)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {

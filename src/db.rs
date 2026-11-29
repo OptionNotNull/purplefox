@@ -954,26 +954,86 @@ pub fn day_col(table: &str) -> Option<&'static str> {
 #[derive(Debug, Row, Deserialize)]
 pub struct DayCount {
     pub day: String,
+    pub hour: Option<u8>,
     pub rows: u64,
 }
 
-pub async fn export_days(c: &Client, table: &str) -> Result<Vec<DayCount>> {
-    let col = day_col(table).context("unknown table")?;
-    let fin = if table == "markets" { " FINAL" } else { "" };
-    Ok(c.query(&format!(
-        "SELECT toString(toDate({col})) AS day, count() AS rows FROM {table}{fin} GROUP BY day ORDER BY day"
-    ))
-    .fetch_all()
-    .await?)
+/// Tables whose rows belong to a market: hourly export groups them by the round's start hour, which follows the
+/// primary key (via `slug`) instead of scanning every row's time.
+fn by_round(table: &str) -> bool {
+    matches!(table, "book_snapshots" | "book_changes" | "trades")
 }
 
-/// Stream one table-day as Parquet bytes in each table's storage (primary key) order, so ClickHouse reads parts
-/// in order and streams them instead of sorting a whole day (which blows the 300 MiB per-query cap on vps-1).
+/// Settings for long reads on the small vps-1 ClickHouse (~700 MiB total): small blocks and Parquet row groups
+/// (the default row group can buffer 512 MiB), one encoding thread, and cancel when the client hangs up (otherwise
+/// an abandoned export keeps the single CPU busy until it finishes).
+fn export_settings(q: clickhouse::query::Query) -> clickhouse::query::Query {
+    q.with_setting("optimize_read_in_order", "1")
+        .with_setting("max_block_size", "8192")
+        .with_setting("output_format_parquet_row_group_size", "50000")
+        .with_setting("output_format_parquet_row_group_size_bytes", "16777216")
+        .with_setting("output_format_parquet_parallel_encoding", "0")
+        .with_setting("cancel_http_readonly_queries_on_client_close", "1")
+}
+
+/// Row counts per UTC day, or per UTC hour when `hourly` (see `by_round`), from `since` (unix seconds) on.
+pub async fn export_days(
+    c: &Client,
+    table: &str,
+    hourly: bool,
+    since: Option<i64>,
+) -> Result<Vec<DayCount>> {
+    let col = day_col(table).context("unknown table")?;
+    let fin = if table == "markets" { " FINAL" } else { "" };
+    if !hourly {
+        return Ok(c
+            .query(&format!(
+                "SELECT toString(toDate({col})) AS day, CAST(NULL AS Nullable(UInt8)) AS hour, count() AS rows
+                 FROM {table}{fin} GROUP BY day ORDER BY day"
+            ))
+            .fetch_all()
+            .await?);
+    }
+    let since = since.unwrap_or(0);
+    let sql = if by_round(table) {
+        format!(
+            "SELECT toString(toDate(m.h)) AS day, toNullable(toHour(m.h)) AS hour, sum(t.n) AS rows
+             FROM (SELECT slug, count() AS n FROM {table}
+                   WHERE slug IN (SELECT slug FROM markets FINAL WHERE round_start >= toDateTime(?))
+                   GROUP BY slug) AS t
+             INNER JOIN (SELECT slug, toStartOfHour(round_start) AS h FROM markets FINAL
+                         WHERE round_start >= toDateTime(?)) AS m ON t.slug = m.slug
+             GROUP BY m.h ORDER BY m.h"
+        )
+    } else {
+        format!(
+            "SELECT toString(toDate(h)) AS day, toNullable(toHour(h)) AS hour, count() AS rows
+             FROM (SELECT toStartOfHour({col}) AS h FROM {table}{fin} WHERE {col} >= toDateTime(?))
+             GROUP BY h ORDER BY h"
+        )
+    };
+    let mut q = c.query(&sql).bind(since);
+    if by_round(table) {
+        q = q.bind(since); // markets appear twice
+    }
+    Ok(q.fetch_all().await?)
+}
+
+/// Stream one table-day (or one hour of it, see `export_days`) as Parquet bytes in each table's storage (primary
+/// key) order, so ClickHouse streams instead of sorting (a sorted day blows the 300 MiB per-query cap on vps-1).
 /// Replay order is the global `seq`: sort by it locally after loading.
-pub fn export_day(c: &Client, table: &str, day: &str) -> Result<clickhouse::query::BytesCursor> {
+pub fn export_day(
+    c: &Client,
+    table: &str,
+    day: &str,
+    hour: Option<u32>,
+) -> Result<clickhouse::query::BytesCursor> {
     let col = day_col(table).context("unknown table")?;
     if day.len() != 10 || !day.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
         bail!("bad day {day}");
+    }
+    if hour.is_some_and(|h| h > 23) {
+        bail!("hour must be 0..23");
     }
     let (fin, order) = match table {
         "markets" => (" FINAL", "coin, round_start, slug"),
@@ -981,18 +1041,24 @@ pub fn export_day(c: &Client, table: &str, day: &str) -> Result<clickhouse::quer
         "trades" => ("", "coin, ts, seq"),
         _ => ("", col),
     };
-    let sql =
-        format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}");
-    Ok(c.query(&sql)
-        .bind(day)
-        // vps-1 ClickHouse has ~700 MiB total: keep blocks and Parquet row groups small (the default row group can
-        // buffer 512 MiB) and encode on one thread.
-        .with_setting("optimize_read_in_order", "1")
-        .with_setting("max_block_size", "8192")
-        .with_setting("output_format_parquet_row_group_size", "50000")
-        .with_setting("output_format_parquet_row_group_size_bytes", "16777216")
-        .with_setting("output_format_parquet_parallel_encoding", "0")
-        .fetch_bytes("Parquet")?)
+    let sql = match hour {
+        None => {
+            format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}")
+        }
+        Some(_) if by_round(table) => format!(
+            "SELECT * FROM {table} WHERE slug IN (
+               SELECT slug FROM markets FINAL WHERE toStartOfHour(round_start) = toDateTime(?)
+             ) ORDER BY {order}"
+        ),
+        Some(_) => format!(
+            "SELECT * FROM {table}{fin} WHERE toStartOfHour({col}) = toDateTime(?) ORDER BY {order}"
+        ),
+    };
+    let q = match hour {
+        None => c.query(&sql).bind(day),
+        Some(h) => c.query(&sql).bind(format!("{day} {h:02}:00:00")),
+    };
+    Ok(export_settings(q).fetch_bytes("Parquet")?)
 }
 
 #[cfg(test)]

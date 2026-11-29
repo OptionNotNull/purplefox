@@ -985,8 +985,13 @@ pub fn export_day(c: &Client, table: &str, day: &str) -> Result<clickhouse::quer
         format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}");
     Ok(c.query(&sql)
         .bind(day)
+        // vps-1 ClickHouse has ~700 MiB total: keep blocks and Parquet row groups small (the default row group can
+        // buffer 512 MiB) and encode on one thread.
         .with_setting("optimize_read_in_order", "1")
-        .with_setting("output_format_parquet_row_group_size", "100000")
+        .with_setting("max_block_size", "8192")
+        .with_setting("output_format_parquet_row_group_size", "50000")
+        .with_setting("output_format_parquet_row_group_size_bytes", "16777216")
+        .with_setting("output_format_parquet_parallel_encoding", "0")
         .fetch_bytes("Parquet")?)
 }
 

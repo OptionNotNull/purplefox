@@ -967,20 +967,27 @@ pub async fn export_days(c: &Client, table: &str) -> Result<Vec<DayCount>> {
     .await?)
 }
 
-/// Stream one table-day as Parquet bytes, ordered for replay (by seq where present).
+/// Stream one table-day as Parquet bytes in each table's storage (primary key) order, so ClickHouse reads parts
+/// in order and streams them instead of sorting a whole day (which blows the 300 MiB per-query cap on vps-1).
+/// Replay order is the global `seq`: sort by it locally after loading.
 pub fn export_day(c: &Client, table: &str, day: &str) -> Result<clickhouse::query::BytesCursor> {
     let col = day_col(table).context("unknown table")?;
     if day.len() != 10 || !day.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
         bail!("bad day {day}");
     }
     let (fin, order) = match table {
-        "markets" => (" FINAL", "round_start, coin"),
-        "book_snapshots" | "book_changes" | "trades" => ("", "seq"),
+        "markets" => (" FINAL", "coin, round_start, slug"),
+        "book_snapshots" | "book_changes" => ("", "coin, slug, outcome, seq"),
+        "trades" => ("", "coin, ts, seq"),
         _ => ("", col),
     };
     let sql =
         format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}");
-    Ok(c.query(&sql).bind(day).fetch_bytes("Parquet")?)
+    Ok(c.query(&sql)
+        .bind(day)
+        .with_setting("optimize_read_in_order", "1")
+        .with_setting("output_format_parquet_row_group_size", "100000")
+        .fetch_bytes("Parquet")?)
 }
 
 #[cfg(test)]

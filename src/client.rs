@@ -1,8 +1,10 @@
 //! CLI side: gRPC client, table output, and `pull` into local Parquet files.
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tonic::codec::CompressionEncoding;
@@ -164,6 +166,8 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
         Ok(b) => serde_json::from_slice(&b).context("bad manifest.json")?,
         Err(_) => Manifest::new(),
     };
+    // List what's missing first so the overall bar knows the total.
+    let mut plan = Vec::new();
     for (table, _) in EXPORT_TABLES {
         if (*table == "raw_events" && !raw)
             || (!only.is_empty() && !only.iter().any(|t| t == table))
@@ -177,8 +181,6 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
             .await?
             .into_inner()
             .days;
-        let dir = out.join(table);
-        tokio::fs::create_dir_all(&dir).await?;
         let have = manifest.get(*table);
         let todo: Vec<_> = days
             .into_iter()
@@ -186,40 +188,62 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
             .collect();
         if todo.is_empty() {
             eprintln!("{table}: up to date");
-            continue;
         }
         for d in todo {
-            let file = dir.join(format!("{}.parquet", d.day));
-            let tmp = dir.join(format!(".{}.parquet.part", d.day));
-            let mut f = tokio::fs::File::create(&tmp).await?;
-            let mut stream = cl
-                .export_day(pb::ExportDayRequest {
-                    table: table.to_string(),
-                    day: d.day.clone(),
-                })
-                .await?
-                .into_inner();
-            let mut bytes = 0usize;
-            while let Some(chunk) = stream.message().await? {
-                bytes += chunk.data.len();
-                f.write_all(&chunk.data).await?;
-            }
-            f.flush().await?;
-            drop(f);
-            tokio::fs::rename(&tmp, &file).await?;
-            eprintln!(
-                "{table}/{}: {} rows, {:.1} MB",
-                d.day,
-                d.rows,
-                bytes as f64 / 1e6
-            );
-            manifest
-                .entry(table.to_string())
-                .or_default()
-                .insert(d.day, d.rows);
-            tokio::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?).await?;
+            plan.push((*table, d));
         }
     }
+
+    let mp = MultiProgress::new();
+    let total_rows: u64 = plan.iter().map(|(_, d)| d.rows).sum();
+    let overall = mp.add(ProgressBar::new(plan.len() as u64));
+    overall.set_style(
+        ProgressStyle::with_template(
+            "{prefix:>5} [{bar:30.cyan/blue}] {pos}/{len} files  {msg}  elapsed {elapsed}",
+        )?
+        .progress_chars("=> "),
+    );
+    overall.set_prefix("total");
+    overall.set_message(format!("{total_rows} rows"));
+    let day_style = ProgressStyle::with_template(
+        "{spinner:.green} {prefix:<26} {msg:>14} rows  {bytes:>10} {bytes_per_sec:>12}  {elapsed}",
+    )?;
+
+    for (table, d) in plan {
+        let dir = out.join(table);
+        tokio::fs::create_dir_all(&dir).await?;
+        let file = dir.join(format!("{}.parquet", d.day));
+        let tmp = dir.join(format!(".{}.parquet.part", d.day));
+        let bar = mp.insert_before(&overall, ProgressBar::no_length());
+        bar.set_style(day_style.clone());
+        bar.set_prefix(format!("{table}/{}", d.day));
+        bar.set_message(d.rows.to_string());
+        bar.enable_steady_tick(Duration::from_millis(120));
+        // The server streams nothing until ClickHouse starts producing output, so the spinner shows it's alive.
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        let mut stream = cl
+            .export_day(pb::ExportDayRequest {
+                table: table.to_string(),
+                day: d.day.clone(),
+            })
+            .await?
+            .into_inner();
+        while let Some(chunk) = stream.message().await? {
+            bar.inc(chunk.data.len() as u64);
+            f.write_all(&chunk.data).await?;
+        }
+        f.flush().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, &file).await?;
+        bar.finish();
+        overall.inc(1);
+        manifest
+            .entry(table.to_string())
+            .or_default()
+            .insert(d.day, d.rows);
+        tokio::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?).await?;
+    }
+    overall.finish();
     eprintln!("pulled into {}", out.display());
     Ok(())
 }

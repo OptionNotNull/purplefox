@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
+use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tonic::codec::CompressionEncoding;
@@ -154,6 +154,15 @@ pub fn print_book(label: &str, b: &pb::Book) {
 
 // ---------------------------------------------------------------- pull
 
+/// 4s, 5m 12s, 1h 03m.
+fn short_secs(s: u64) -> String {
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// Local manifest: table -> day -> row count at time of download.
 type Manifest = BTreeMap<String, BTreeMap<String, u64>>;
 
@@ -208,40 +217,62 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
     overall.enable_steady_tick(Duration::from_millis(500));
     let day_style = ProgressStyle::with_template(
         "{spinner:.green} {prefix:<26} {msg:>14} rows  {bytes:>10} {bytes_per_sec:>12}  {elapsed}",
-    )?
-    .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓");
+    )?;
+    // A permanent line per file. Live bars are redrawn in place and vanish once dropped, so each finished (or
+    // failed) file is printed above them with `mp.println` and lands in the scrollback.
+    let done_line = |mark: &str, name: &str, rows: u64, bar: &ProgressBar| {
+        let secs = bar.elapsed().as_secs_f64();
+        let rate = if secs > 0.0 {
+            bar.position() as f64 / secs
+        } else {
+            0.0
+        };
+        format!(
+            "{mark} {name:<26} {rows:>14} rows  {:>10} {:>10}/s  {}",
+            HumanBytes(bar.position()).to_string(),
+            HumanBytes(rate as u64).to_string(),
+            short_secs(bar.elapsed().as_secs())
+        )
+    };
 
     for (table, d) in plan {
-        let dir = out.join(table);
-        tokio::fs::create_dir_all(&dir).await?;
-        let file = dir.join(format!("{}.parquet", d.day));
-        let tmp = dir.join(format!(".{}.parquet.part", d.day));
-        // Abandon (not clear) on drop so a failed file's line stays visible above the error.
-        let bar = mp.insert_before(
-            &overall,
-            ProgressBar::no_length().with_finish(ProgressFinish::Abandon),
-        );
+        let name = format!("{table}/{}", d.day);
+        let bar = mp.insert_before(&overall, ProgressBar::no_length());
         bar.set_style(day_style.clone());
-        bar.set_prefix(format!("{table}/{}", d.day));
+        bar.set_prefix(name.clone());
         bar.set_message(d.rows.to_string());
+        // The server sends nothing until ClickHouse starts producing output: the spinner shows it's alive.
         bar.enable_steady_tick(Duration::from_millis(120));
-        // The server streams nothing until ClickHouse starts producing output, so the spinner shows it's alive.
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        let mut stream = cl
-            .export_day(pb::ExportDayRequest {
-                table: table.to_string(),
-                day: d.day.clone(),
-            })
-            .await?
-            .into_inner();
-        while let Some(chunk) = stream.message().await? {
-            bar.inc(chunk.data.len() as u64);
-            f.write_all(&chunk.data).await?;
+        let res = async {
+            let dir = out.join(table);
+            tokio::fs::create_dir_all(&dir).await?;
+            let file = dir.join(format!("{}.parquet", d.day));
+            let tmp = dir.join(format!(".{}.parquet.part", d.day));
+            let mut f = tokio::fs::File::create(&tmp).await?;
+            let mut stream = cl
+                .export_day(pb::ExportDayRequest {
+                    table: table.to_string(),
+                    day: d.day.clone(),
+                })
+                .await?
+                .into_inner();
+            while let Some(chunk) = stream.message().await? {
+                bar.inc(chunk.data.len() as u64);
+                f.write_all(&chunk.data).await?;
+            }
+            f.flush().await?;
+            drop(f);
+            tokio::fs::rename(&tmp, &file).await?;
+            anyhow::Ok(())
         }
-        f.flush().await?;
-        drop(f);
-        tokio::fs::rename(&tmp, &file).await?;
-        bar.finish();
+        .await;
+        bar.finish_and_clear();
+        if let Err(e) = res {
+            mp.println(done_line("✗", &name, d.rows, &bar))?;
+            overall.abandon();
+            return Err(e);
+        }
+        mp.println(done_line("✓", &name, d.rows, &bar))?;
         overall.inc(1);
         manifest
             .entry(table.to_string())
@@ -250,6 +281,7 @@ pub async fn pull(cl: &mut Grpc, out: &Path, raw: bool, only: &[String]) -> Resu
         tokio::fs::write(&mpath, serde_json::to_vec_pretty(&manifest)?).await?;
     }
     overall.finish();
-    mp.suspend(|| eprintln!("\npulled into {}", out.display()));
+    // The finished bar leaves the cursor at the end of its line.
+    eprintln!("\npulled into {}", out.display());
     Ok(())
 }

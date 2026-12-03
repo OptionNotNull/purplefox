@@ -50,6 +50,15 @@ jobs:
             ${{ env.IMAGE_LC }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Publisher image (daily Hugging Face upload)
+        uses: docker/build-push-action@v6
+        with:
+          target: publisher
+          push: true
+          tags: |
+            ${{ env.IMAGE_LC }}:${{ github.sha }}-publisher
+            ${{ env.IMAGE_LC }}:latest-publisher
+          cache-from: type=gha
 
   deploy:
     needs: image

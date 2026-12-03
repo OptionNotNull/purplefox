@@ -9,6 +9,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked && cp target/release/purplefox /purplefox
 
+# Daily Hugging Face publisher (scripts/hf-publish.sh): purplefox + the hf CLI. Build with --target publisher.
+FROM python:3.12-slim-bookworm AS publisher
+LABEL org.opencontainers.image.source=https://github.com/OptionNotNull/purplefox
+RUN pip install --no-cache-dir "huggingface_hub==2.*" \
+    && useradd -r -u 10001 -m purplefox \
+    && install -d -o purplefox /data
+COPY --from=build /purplefox /usr/local/bin/purplefox
+COPY scripts/hf-publish.sh /usr/local/bin/hf-publish
+COPY dataset/README.md /usr/share/purplefox/README.md
+USER purplefox
+ENV DATA=/data DAILY_AT=00:30
+ENTRYPOINT ["hf-publish"]
+
+# Default target: collector / api.
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.source=https://github.com/OptionNotNull/purplefox
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

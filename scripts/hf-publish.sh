@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Publish finished UTC days to a Hugging Face dataset, one commit per day.
+#
+#   1. `purplefox pull` mirrors the server into $DATA/<table>/<YYYY-MM-DD>/<HH>.parquet (incremental; hours are by
+#      round start for market tables, so a day is final once its last round has closed, ~00:00:15 next day).
+#   2. Each finished day not yet in $DATA/published.txt is uploaded to data/<table>/<day>/ in the dataset repo.
+#   3. Once uploaded, the local day folders are deleted (the pull manifest remembers them, so they are not refetched).
+#
+# Needs `purplefox` and `hf` (pip install huggingface_hub) on PATH.
+# Env: HF_REPO (required), HF_TOKEN (required unless DRY_RUN=1), PURPLEFOX_HOST / PURPLEFOX_TOKEN (for pull),
+#      DATA (default ./hf-data), TABLES (default markets,book_snapshots,book_changes,trades,connections),
+#      DRY_RUN=1 to pull and list what would be uploaded without uploading or deleting anything,
+#      CARD (default: dataset/README.md next to this script's repo, or /usr/share/purplefox/README.md) dataset card,
+#      DAILY_AT=HH:MM (UTC) to keep running and publish once a day at that time (for a long-lived container).
+set -euo pipefail
+
+if [[ -n ${DAILY_AT:-} ]]; then
+  while :; do
+    now=$(date -u +%s)
+    next=$(date -u -d "today $DAILY_AT" +%s)
+    ((next > now)) || next=$(date -u -d "tomorrow $DAILY_AT" +%s)
+    echo "next run $(date -u -d "@$next" +%FT%TZ)"
+    sleep $((next - now))
+    DAILY_AT= "$0" || echo "run failed (exit $?); retrying at the next run"
+  done
+fi
+
+: "${HF_REPO:?set HF_REPO, e.g. estradax/polymarket-5m-updown}"
+DATA=${DATA:-./hf-data}
+TABLES=${TABLES:-markets,book_snapshots,book_changes,trades,connections}
+DRY_RUN=${DRY_RUN:-0}
+[[ $DRY_RUN == 1 ]] || : "${HF_TOKEN:?set HF_TOKEN}"
+
+mkdir -p "$DATA"
+published="$DATA/published.txt"
+touch "$published"
+
+card=${CARD:-}
+if [[ -z $card ]]; then
+  for c in "$(dirname "$0")/../dataset/README.md" /usr/share/purplefox/README.md; do [[ -f $c ]] && card=$c && break; done
+fi
+if [[ -n $card && $DRY_RUN != 1 ]]; then
+  hf upload "$HF_REPO" "$card" README.md --repo-type dataset --commit-message "docs: dataset card" >/dev/null
+fi
+
+purplefox pull --out "$DATA" --tables "$TABLES"
+
+# A day is finished once its last round (23:55) has closed and been flushed: wait until 00:10 UTC next day.
+cutoff=$(date -u -d '-10 min' +%F 2>/dev/null || date -u -v-10M +%F)
+
+IFS=, read -ra tables <<<"$TABLES"
+days=$(for t in "${tables[@]}"; do [[ -d $DATA/$t ]] && ls "$DATA/$t"; done | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -u)
+
+for day in $days; do
+  [[ $day < $cutoff ]] || continue
+  grep -qx "$day" "$published" && continue
+  files=$(find "$DATA" -path "$DATA/*/$day/*.parquet" | wc -l | tr -d ' ')
+  size=$(du -ch "$DATA"/*/"$day" 2>/dev/null | tail -1 | cut -f1)
+  echo "$day: $files files, $size"
+  [[ $DRY_RUN == 1 ]] && continue
+  # Paths relative to $DATA match data/<table>/<day>/<HH>.parquet in the repo.
+  hf upload "$HF_REPO" "$DATA" data --repo-type dataset \
+    --include "*/$day/*.parquet" --commit-message "data: $day"
+  echo "$day" >>"$published"
+  rm -rf "$DATA"/*/"$day"
+done

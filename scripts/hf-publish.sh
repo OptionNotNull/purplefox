@@ -11,6 +11,7 @@
 #      DATA (default ./hf-data), TABLES (default markets,book_snapshots,book_changes,trades,connections),
 #      DRY_RUN=1 to pull and list what would be uploaded without uploading or deleting anything,
 #      CARD (default: dataset/README.md next to this script's repo, or /usr/share/purplefox/README.md) dataset card,
+#      BATCH (default 6) hourly files per upload commit for book_* tables,
 #      DAILY_AT=HH:MM (UTC) to keep running and publish once a day at that time (for a long-lived container).
 set -euo pipefail
 
@@ -58,9 +59,24 @@ for day in $days; do
   size=$(du -ch "$DATA"/*/"$day" 2>/dev/null | tail -1 | cut -f1)
   echo "$day: $files files, $size"
   [[ $DRY_RUN == 1 ]] && continue
-  # Paths relative to $DATA match data/<table>/<day>/<HH>.parquet in the repo.
-  hf upload "$HF_REPO" "$DATA" data --repo-type dataset \
-    --include "*/$day/*.parquet" --commit-message "data: $day"
+  # Upload in batches of $BATCH hourly files per table: `hf upload` memory grows with the bytes in one call (a whole
+  # day of book_changes, ~2 GB, OOMs a 256 MiB container). Re-uploading a batch that is already there is a no-op,
+  # so a failed day is simply retried in full on the next run. Paths relative to $DATA match the repo's data/.
+  for t in "${tables[@]}"; do
+    [[ -d $DATA/$t/$day ]] || continue
+    hours=()
+    while IFS= read -r f; do hours+=("$f"); done < <(cd "$DATA" && ls "$t/$day"/*.parquet)
+    n=${#hours[@]}
+    b=$n
+    [[ $t == book_* ]] && b=${BATCH:-6} # the small tables go up in one commit
+    for ((i = 0; i < n; i += b)); do
+      inc=()
+      for f in "${hours[@]:i:b}"; do inc+=(--include "$f"); done
+      hf upload "$HF_REPO" "$DATA" data --repo-type dataset "${inc[@]}" \
+        --commit-message "data: $day $t ($((i / b + 1))/$(((n + b - 1) / b)))" >/dev/null
+    done
+    echo "  $t: $n files"
+  done
   echo "$day" >>"$published"
   rm -rf "$DATA"/*/"$day"
 done

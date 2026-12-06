@@ -17,6 +17,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_book_changes_compression",
         include_str!("../migrations/0002_book_changes_compression.sql"),
     ),
+    ("0003_fills", include_str!("../migrations/0003_fills.sql")),
 ];
 
 #[derive(Clone, Debug)]
@@ -210,7 +211,7 @@ struct Batch {
     raw: Vec<RawRow>,
 }
 
-async fn insert_all<T>(c: &Client, table: &str, rows: &mut Vec<T>) -> Result<()>
+pub(crate) async fn insert_all<T>(c: &Client, table: &str, rows: &mut Vec<T>) -> Result<()>
 where
     T: Row + Serialize + for<'a> Row<Value<'a> = T>,
 {
@@ -941,6 +942,7 @@ pub const EXPORT_TABLES: &[(&str, &str)] = &[
     ("book_changes", "recv"),
     ("trades", "recv"),
     ("connections", "ts"),
+    ("fills", "block_ts"),
     ("raw_events", "recv"),
 ];
 
@@ -961,7 +963,10 @@ pub struct DayCount {
 /// Tables whose rows belong to a market: hourly export groups them by the round's start hour, which follows the
 /// primary key (via `slug`) instead of scanning every row's time.
 fn by_round(table: &str) -> bool {
-    matches!(table, "book_snapshots" | "book_changes" | "trades")
+    matches!(
+        table,
+        "book_snapshots" | "book_changes" | "trades" | "fills"
+    )
 }
 
 /// Settings for long reads on the small vps-1 ClickHouse (~700 MiB total): small blocks and Parquet row groups
@@ -984,7 +989,11 @@ pub async fn export_days(
     since: Option<i64>,
 ) -> Result<Vec<DayCount>> {
     let col = day_col(table).context("unknown table")?;
-    let fin = if table == "markets" { " FINAL" } else { "" };
+    let fin = if matches!(table, "markets" | "fills") {
+        " FINAL"
+    } else {
+        ""
+    };
     if !hourly {
         return Ok(c
             .query(&format!(
@@ -995,15 +1004,21 @@ pub async fn export_days(
             .await?);
     }
     let since = since.unwrap_or(0);
+    // Fills of an hour's rounds are complete once the fetcher is past their end (+5 min round, +10 min margin).
+    let ready = if table == "fills" {
+        "WHERE m.h + INTERVAL 75 MINUTE <= (SELECT max(ts) FROM fills_cursor FINAL)"
+    } else {
+        ""
+    };
     let sql = if by_round(table) {
         format!(
             "SELECT toString(toDate(m.h)) AS day, toNullable(toHour(m.h)) AS hour, sum(t.n) AS rows
-             FROM (SELECT slug, count() AS n FROM {table}
+             FROM (SELECT slug, count() AS n FROM {table}{fin}
                    WHERE slug IN (SELECT slug FROM markets FINAL WHERE round_start >= toDateTime(?))
                    GROUP BY slug) AS t
              INNER JOIN (SELECT slug, toStartOfHour(round_start) AS h FROM markets FINAL
                          WHERE round_start >= toDateTime(?)) AS m ON t.slug = m.slug
-             GROUP BY m.h ORDER BY m.h"
+             {ready} GROUP BY m.h ORDER BY m.h"
         )
     } else {
         format!(
@@ -1039,14 +1054,24 @@ pub fn export_day(
         "markets" => (" FINAL", "coin, round_start, slug"),
         "book_snapshots" | "book_changes" => ("", "coin, slug, outcome, seq"),
         "trades" => ("", "coin, ts, seq"),
+        // Small (thousands of rows per round): sorting on the fly is cheap and gives chain order.
+        "fills" => (" FINAL", "block_number, log_index"),
         _ => ("", col),
+    };
+    // `fills.inserted` is only the dedup version: not part of the published table.
+    let cols = if table == "fills" {
+        "* EXCEPT inserted"
+    } else {
+        "*"
     };
     let sql = match hour {
         None => {
-            format!("SELECT * FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}")
+            format!(
+                "SELECT {cols} FROM {table}{fin} WHERE toDate({col}) = toDate(?) ORDER BY {order}"
+            )
         }
         Some(_) if by_round(table) => format!(
-            "SELECT * FROM {table} WHERE slug IN (
+            "SELECT {cols} FROM {table}{fin} WHERE slug IN (
                SELECT slug FROM markets FINAL WHERE toStartOfHour(round_start) = toDateTime(?)
              ) ORDER BY {order}"
         ),
@@ -1058,7 +1083,13 @@ pub fn export_day(
         None => c.query(&sql).bind(day),
         Some(h) => c.query(&sql).bind(format!("{day} {h:02}:00:00")),
     };
-    Ok(export_settings(q).fetch_bytes("Parquet")?)
+    let mut q = export_settings(q);
+    if table == "fills" {
+        // ClickHouse's Parquet writer can emit the blocks of a sorted result out of order when they are small
+        // (seen on 25.8 with max_block_size 8192): an hour of fills (~150k rows) fits one block.
+        q = q.with_setting("max_block_size", "1048576");
+    }
+    Ok(q.fetch_bytes("Parquet")?)
 }
 
 #[cfg(test)]
@@ -1073,6 +1104,7 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s[0].starts_with("CREATE TABLE a"));
         assert_eq!(statements(MIGRATIONS[0].1).len(), 6);
+        assert_eq!(statements(MIGRATIONS[2].1).len(), 2);
     }
 
     #[test]

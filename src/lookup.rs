@@ -46,7 +46,7 @@ pub fn slug(coin: &str, start: u64) -> String {
     format!("{coin}-updown-5m-{start}")
 }
 
-async fn lookup_one(http: &reqwest::Client, coin: &str, start: u64) -> Result<MarketInfo> {
+pub async fn lookup_one(http: &reqwest::Client, coin: &str, start: u64) -> Result<MarketInfo> {
     let slug = slug(coin, start);
     let url = format!("https://gamma-api.polymarket.com/events?slug={slug}");
     let events: Vec<Event> = http

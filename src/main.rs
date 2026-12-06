@@ -1,6 +1,7 @@
 mod client;
 mod collector;
 mod db;
+mod fills;
 mod lookup;
 mod replay;
 mod server;
@@ -124,6 +125,8 @@ enum Cmd {
         #[command(flatten)]
         api: ApiOpts,
     },
+    /// On-chain fills: Polymarket exchange OrderFilled logs on Polygon -> ClickHouse (backfills from the first market)
+    Fills(FillsArgs),
     /// Apply pending ClickHouse migrations and exit
     Migrate(DbArgs),
     /// Collector state, row counts, recent connection events
@@ -249,6 +252,37 @@ struct CollectArgs {
 }
 
 #[derive(Args, Clone)]
+struct FillsArgs {
+    #[command(flatten)]
+    db: DbArgs,
+    /// Polygon JSON-RPC endpoints, tried in order (comma separated)
+    #[arg(
+        long,
+        env = "PURPLEFOX_POLYGON_RPC",
+        value_delimiter = ',',
+        default_value = "https://polygon-bor-rpc.publicnode.com,https://polygon.drpc.org",
+        hide_env_values = true
+    )]
+    rpc: Vec<String>,
+    #[arg(
+        long,
+        env = "PURPLEFOX_COINS",
+        value_delimiter = ',',
+        default_value = "btc,eth,sol,xrp"
+    )]
+    coins: Vec<String>,
+    /// Only read blocks this deep (Polygon reorg safety)
+    #[arg(long, env = "PURPLEFOX_FILLS_CONFIRMATIONS", default_value_t = 128)]
+    confirmations: u64,
+    /// Blocks per eth_getLogs call
+    #[arg(long, env = "PURPLEFOX_FILLS_CHUNK", default_value_t = 50)]
+    chunk: u64,
+    /// Seconds between polls once caught up
+    #[arg(long, default_value_t = 30)]
+    poll: u64,
+}
+
+#[derive(Args, Clone)]
 struct ApiOpts {
     #[arg(long, env = "PURPLEFOX_BIND", default_value = "127.0.0.1:8000")]
     bind: std::net::SocketAddr,
@@ -277,6 +311,18 @@ async fn main() -> Result<()> {
         }
         Cmd::Collect(c) => run_collect(c, stop_signal()).await,
         Cmd::Api { db, api } => run_api(db.cfg(), api, stop_signal()).await,
+        Cmd::Fills(f) => {
+            let cfg = f.db.cfg();
+            tracing::info!("schema v{}", migrate_wait(&cfg).await?);
+            let conf = fills::Config {
+                rpcs: f.rpc,
+                coins: f.coins,
+                confirmations: f.confirmations,
+                chunk: f.chunk,
+                poll: Duration::from_secs(f.poll),
+            };
+            fills::run(db::client(&cfg), conf, stop_signal()).await
+        }
         Cmd::Migrate(d) => {
             println!("schema at v{}", db::migrate(&d.cfg()).await?);
             Ok(())

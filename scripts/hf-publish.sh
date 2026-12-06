@@ -3,12 +3,15 @@
 #
 #   1. `purplefox pull` mirrors the server into $DATA/<table>/<YYYY-MM-DD>/<HH>.parquet (incremental; hours are by
 #      round start for market tables, so a day is final once its last round has closed, ~00:00:15 next day).
-#   2. Each finished day not yet in $DATA/published.txt is uploaded to data/<table>/<day>/ in the dataset repo.
-#   3. Once uploaded, the local day folders are deleted (the pull manifest remembers them, so they are not refetched).
+#   2. Each finished table-day not yet in $DATA/published.txt is uploaded to data/<table>/<day>/ in the dataset repo.
+#      published.txt holds `<table>/<day>` lines; a bare `<day>` line (older format) covers the original five tables,
+#      so a table added later (fills) is still published for those days.
+#   3. Once uploaded, the local table-day folders are deleted (the pull manifest remembers them, so they are not
+#      refetched).
 #
 # Needs `purplefox` and `hf` (pip install huggingface_hub) on PATH.
 # Env: HF_REPO (required), HF_TOKEN (required unless DRY_RUN=1), PURPLEFOX_HOST / PURPLEFOX_TOKEN (for pull),
-#      DATA (default ./hf-data), TABLES (default markets,book_snapshots,book_changes,trades,connections),
+#      DATA (default ./hf-data), TABLES (default markets,book_snapshots,book_changes,trades,connections,fills),
 #      DRY_RUN=1 to pull and list what would be uploaded without uploading or deleting anything,
 #      CARD (default: dataset/README.md next to this script's repo, or /usr/share/purplefox/README.md) dataset card,
 #      BATCH (default 6) hourly files per upload commit for book_* tables,
@@ -28,7 +31,7 @@ fi
 
 : "${HF_REPO:?set HF_REPO, e.g. estradax/polymarket-5m-updown}"
 DATA=${DATA:-./hf-data}
-TABLES=${TABLES:-markets,book_snapshots,book_changes,trades,connections}
+TABLES=${TABLES:-markets,book_snapshots,book_changes,trades,connections,fills}
 DRY_RUN=${DRY_RUN:-0}
 [[ $DRY_RUN == 1 ]] || : "${HF_TOKEN:?set HF_TOKEN}"
 
@@ -52,18 +55,24 @@ cutoff=$(date -u -d '-10 min' +%F 2>/dev/null || date -u -v-10M +%F)
 IFS=, read -ra tables <<<"$TABLES"
 days=$(for t in "${tables[@]}"; do [[ -d $DATA/$t ]] && ls "$DATA/$t"; done | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -u)
 
+# Tables a bare `<day>` line in published.txt stands for (published before per-table tracking).
+legacy=" markets book_snapshots book_changes trades connections "
+done_already() { grep -qx "$1/$2" "$published" || { [[ $legacy == *" $1 "* ]] && grep -qx "$2" "$published"; }; }
+
 for day in $days; do
   [[ $day < $cutoff ]] || continue
-  grep -qx "$day" "$published" && continue
-  files=$(find "$DATA" -path "$DATA/*/$day/*.parquet" | wc -l | tr -d ' ')
-  size=$(du -ch "$DATA"/*/"$day" 2>/dev/null | tail -1 | cut -f1)
-  echo "$day: $files files, $size"
+  todo=()
+  for t in "${tables[@]}"; do
+    [[ -d $DATA/$t/$day ]] || continue
+    if done_already "$t" "$day"; then rm -rf "${DATA:?}/$t/$day"; else todo+=("$t"); fi
+  done
+  ((${#todo[@]})) || continue
+  echo "$day: ${todo[*]}"
   [[ $DRY_RUN == 1 ]] && continue
   # Upload in batches of $BATCH hourly files per table: `hf upload` memory grows with the bytes in one call (a whole
   # day of book_changes, ~2 GB, OOMs a 256 MiB container). Re-uploading a batch that is already there is a no-op,
   # so a failed day is simply retried in full on the next run. Paths relative to $DATA match the repo's data/.
-  for t in "${tables[@]}"; do
-    [[ -d $DATA/$t/$day ]] || continue
+  for t in "${todo[@]}"; do
     hours=()
     while IFS= read -r f; do hours+=("$f"); done < <(cd "$DATA" && ls "$t/$day"/*.parquet)
     n=${#hours[@]}
@@ -76,7 +85,7 @@ for day in $days; do
         --commit-message "data: $day $t ($((i / b + 1))/$(((n + b - 1) / b)))" >/dev/null
     done
     echo "  $t: $n files"
+    echo "$t/$day" >>"$published"
+    rm -rf "${DATA:?}/$t/$day"
   done
-  echo "$day" >>"$published"
-  rm -rf "$DATA"/*/"$day"
 done

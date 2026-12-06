@@ -1,5 +1,5 @@
 ---
-pretty_name: Polymarket 5m Up/Down order books and trades
+pretty_name: Polymarket 5m Up/Down order books, trades and on-chain fills
 tags:
   - finance
   - polymarket
@@ -20,9 +20,11 @@ configs:
     data_files: "data/markets/*/*.parquet"
   - config_name: connections
     data_files: "data/connections/*/*.parquet"
+  - config_name: fills
+    data_files: "data/fills/*/*.parquet"
 ---
 
-# Polymarket 5m Up/Down: order books and trades
+# Polymarket 5m Up/Down: order books, trades and on-chain fills
 
 Tick-level order book and trade data for Polymarket's 5-minute "Up or Down" crypto markets (BTC, ETH, SOL, XRP),
 recorded continuously from Polymarket's public market websocket by
@@ -38,7 +40,7 @@ after it ends.
 data/<table>/<YYYY-MM-DD>/<HH>.parquet      UTC
 ```
 
-For `book_changes`, `book_snapshots` and `trades`, a file holds **every row of the rounds that start in that hour**,
+For `book_changes`, `book_snapshots`, `trades` and `fills`, a file holds **every row of the rounds that start in that hour**,
 including the pre-open minute and the seconds after close. Rounds are never split across files, so a file may hold rows
 whose time falls in the next hour (or the next day for the 23:55 round). `markets` is bucketed by `round_start`,
 `connections` by `ts`.
@@ -119,6 +121,49 @@ df = pl.read_parquet("hf://datasets/estradax/polymarket-5m-updown/data/book_chan
 | ts | datetime (ms, UTC) | |
 | state | string | `connected`, `closed`, `down`, ... |
 | detail | string | round and error message, if any |
+
+### `fills`: on-chain trades (Polygon `OrderFilled` logs)
+One row per `OrderFilled` event emitted by Polymarket's exchange for a token of a recorded round: who traded, as
+maker or taker, at what price. Read from Polygon itself, so unlike `trades` it covers the whole life of the market,
+including the ~24 h before the round when the market already accepts orders (`sec` down to about -86400).
+
+| column | type | |
+|---|---|---|
+| block_number | uint64 | Polygon block |
+| block_ts | datetime (ms, UTC) | block time (second precision) |
+| tx_hash, log_index | string, uint32 | the log's identity (unique) |
+| exchange | string | contract that emitted the log (see below) |
+| order_hash | string | the filled order |
+| maker | string | owner of that order (a Polymarket proxy / deposit wallet, not an EOA) |
+| taker | string | counterparty as emitted; equals `exchange` on the taker order's own row (see below) |
+| side | string | `buy` or `sell`, for the order in `order_hash` |
+| token_id | string | outcome token traded (decimal) |
+| maker_amount, taker_amount | float64 | amounts the order gave / got, in units (raw / 1e6) |
+| fee | float64 | fee charged on this fill, in collateral units |
+| coin, slug, outcome | string | the round and `up` / `down`, as in `markets` |
+| price | float64 | collateral per share: `maker_amount / taker_amount` for a buy, `taker_amount / maker_amount` for a sell |
+| size | float64 | shares: `taker_amount` for a buy, `maker_amount` for a sell |
+| sec | float64 | `block_ts` minus round start, in seconds |
+
+Files are sorted by (`block_number`, `log_index`) and bucketed by the round's start hour like the other market tables.
+
+- **Source.** Event `OrderFilled(bytes32 indexed orderHash, address indexed maker, address indexed taker, uint8 side,
+  uint256 tokenId, uint256 makerAmountFilled, uint256 takerAmountFilled, uint256 fee, bytes32 builder,
+  bytes32 metadata)` (topic0 `0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee`), from
+  `0xe111180000d2663c0091e4f400237545b87b996b` (CTF Exchange V2: btc and eth rounds until 2026-12-01 18:55 UTC) and
+  `0xe3333700ca9d93003f00f0f71f8515005f6c00aa` (ExchangeV3: btc and eth from 2026-12-01 19:00, sol and xrp
+  throughout). Only blocks with 128 confirmations are read.
+- **One match, several rows.** When a taker order matches resting orders, the exchange logs one row per resting
+  (maker) order, with `taker` = the taker's wallet, plus one row for the taker's own order, with `maker` = the taker's
+  wallet and `taker` = the exchange contract. Every share is therefore counted twice: `sum(size)` over all rows is 2x
+  the traded volume. Use `taker == exchange` rows for taker flow (one per match) and the others for maker flow. A buy of
+  `up` can match a buy of `down` (the exchange mints the pair), so the rows of one match can be on both outcomes.
+- **Fees.** Only taker-order rows (`taker == exchange`) pay; makers pay 0. In this data the fee is
+  `0.05 * price * (1 - price) * size`, in collateral (pUSD).
+- **`fills` vs `trades`.** `trades` is the websocket's last-trade feed while the collector is connected (from 60 s
+  before the round); `fills` is the settled on-chain record over the market's whole life. Expect taker-row volume to
+  be a bit above `trades` volume, mostly from pre-open trading.
+- Coverage starts with the dataset (2026-11-28). A day's fills are published once the fetcher has passed its last round.
 
 ## Caveats
 

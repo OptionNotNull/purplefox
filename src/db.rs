@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::collector::Ev;
-use crate::util::{ROUND_SECS, now_ms, price_f, price_key};
+use crate::util::{now_ms, price_f, price_key, round_secs};
 
 /// Ordered migrations. Append only; never edit one that has shipped.
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -285,7 +285,7 @@ impl Writer {
                         (m.coin.clone(), m.slug.clone(), "down"),
                     );
                     b.markets.push(MarketRow {
-                        round_end: (m.round_start + ROUND_SECS) as u32,
+                        round_end: (m.round_start + round_secs()) as u32,
                         round_start: m.round_start as u32,
                         coin: m.coin,
                         slug: m.slug,
@@ -1004,11 +1004,14 @@ pub async fn export_days(
             .await?);
     }
     let since = since.unwrap_or(0);
-    // Fills of an hour's rounds are complete once the fetcher is past their end (+5 min round, +10 min margin).
+    // Fills of an hour's rounds are complete once the fetcher is past their end (+ last round, + 10 min margin).
     let ready = if table == "fills" {
-        "WHERE m.h + INTERVAL 75 MINUTE <= (SELECT max(ts) FROM fills_cursor FINAL)"
+        format!(
+            "WHERE m.h + INTERVAL {} SECOND <= (SELECT max(ts) FROM fills_cursor FINAL)",
+            3600 + round_secs() + 600
+        )
     } else {
-        ""
+        String::new()
     };
     let sql = if by_round(table) {
         format!(

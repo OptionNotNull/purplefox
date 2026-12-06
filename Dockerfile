@@ -18,6 +18,8 @@ RUN pip install --no-cache-dir "huggingface_hub==2.*" \
 COPY --from=build /purplefox /usr/local/bin/purplefox
 COPY scripts/hf-publish.sh /usr/local/bin/hf-publish
 COPY dataset/README.md /usr/share/purplefox/README.md
+# The 15m stack's publisher sets CARD=/usr/share/purplefox/README-15m.md.
+COPY dataset/README-15m.md /usr/share/purplefox/README-15m.md
 USER purplefox
 ENV DATA=/data DAILY_AT=00:30
 ENTRYPOINT ["hf-publish"]

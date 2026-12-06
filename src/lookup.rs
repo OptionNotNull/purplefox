@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
-use crate::util::{ROUND_SECS, now_secs};
+use crate::util::{now_secs, round_secs, tf};
 
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
@@ -43,7 +43,7 @@ pub fn client() -> reqwest::Client {
 }
 
 pub fn slug(coin: &str, start: u64) -> String {
-    format!("{coin}-updown-5m-{start}")
+    format!("{coin}-updown-{}-{start}", tf())
 }
 
 pub async fn lookup_one(http: &reqwest::Client, coin: &str, start: u64) -> Result<MarketInfo> {
@@ -111,7 +111,7 @@ pub async fn lookup_round(
             tracing::warn!("round {start}: continuing with {} coins: {e:#}", out.len());
             return Ok(out);
         }
-        if now_secs() >= start + ROUND_SECS {
+        if now_secs() >= start + round_secs() {
             return Err(e.context("round ended before lookup succeeded"));
         }
         tracing::warn!("lookup round {start} failed: {e:#}; retry in {delay:?}");

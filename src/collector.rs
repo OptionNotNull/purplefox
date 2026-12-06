@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::lookup::{self, MarketInfo};
-use crate::util::{ROUND_SECS, now_ms, now_secs, num, round_start, round4};
+use crate::util::{now_ms, now_secs, num, round_secs, round_start, round4};
 
 /// Open the next round's connection this many seconds before it starts.
 const LEAD_SECS: u64 = 60;
@@ -299,7 +299,7 @@ async fn session(ctx: &Ctx, round: u64, tokens: &[String], deadline: u64) -> Res
 
 /// Keep one round's connection up (reconnecting on errors) from now until round end + TAIL_SECS.
 async fn round_task(ctx: Ctx, round: u64, tokens: Vec<String>) {
-    let deadline = round + ROUND_SECS + TAIL_SECS;
+    let deadline = round + round_secs() + TAIL_SECS;
     let mut backoff = Duration::from_secs(1);
     while now_secs() < deadline {
         match session(&ctx, round, &tokens, deadline).await {
@@ -332,7 +332,7 @@ pub async fn run(coins: Vec<String>, raw: bool, tx: mpsc::Sender<Ev>, ready_file
     let mut next = round_start(now_secs());
     loop {
         // Don't spawn rounds that are already over (e.g. after a long lookup outage).
-        if next + ROUND_SECS <= now_secs() {
+        if next + round_secs() <= now_secs() {
             next = round_start(now_secs());
         }
         match lookup::lookup_round(&http, &coins, next).await {
@@ -359,7 +359,7 @@ pub async fn run(coins: Vec<String>, raw: bool, tx: mpsc::Sender<Ev>, ready_file
             }
         }
         while tasks.try_join_next().is_some() {}
-        next += ROUND_SECS;
+        next += round_secs();
         let wake = next.saturating_sub(LEAD_SECS);
         tokio::time::sleep(Duration::from_secs(wake.saturating_sub(now_secs()))).await;
     }

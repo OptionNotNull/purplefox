@@ -25,9 +25,12 @@ use client::{cents, n2, opt_cents, opt_time, print_book, print_json, table, time
 #[command(
     name = "purplefox",
     version,
-    about = "Polymarket 5m Up/Down recorder and query CLI"
+    about = "Polymarket 5m / 15m Up/Down recorder and query CLI"
 )]
 struct Cli {
+    /// Market timeframe: 5m or 15m (a server records/serves one; the client must match its server)
+    #[arg(long, env = "PURPLEFOX_TF", default_value = "5m", global = true)]
+    tf: String,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -301,7 +304,9 @@ async fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    util::set_timeframe(&cli.tf)?;
+    match cli.cmd {
         Cmd::Serve { collect: c, api: a } => {
             let stop = stop_signal();
             let cfg = c.db.cfg();
@@ -813,7 +818,7 @@ async fn query(cmd: Cmd) -> Result<()> {
             ..
         } => {
             let at = util::parse_time(&round)?;
-            let round_start = (at / 1000) - (at / 1000).rem_euclid(util::ROUND_SECS as i64);
+            let round_start = (at / 1000) - (at / 1000).rem_euclid(util::round_secs() as i64);
             let from_ms = from.as_deref().map(util::parse_time).transpose()?;
             let t = std::time::Instant::now();
             let mut stream = cl

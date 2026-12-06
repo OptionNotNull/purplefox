@@ -13,7 +13,8 @@
 # Env: HF_REPO (required), HF_TOKEN (required unless DRY_RUN=1), PURPLEFOX_HOST / PURPLEFOX_TOKEN (for pull),
 #      DATA (default ./hf-data), TABLES (default markets,book_snapshots,book_changes,trades,connections,fills),
 #      DRY_RUN=1 to pull and list what would be uploaded without uploading or deleting anything,
-#      CARD (default: dataset/README.md next to this script's repo, or /usr/share/purplefox/README.md) dataset card,
+#      CARD (default: dataset/README.md next to this script's repo, or /usr/share/purplefox/README.md) dataset card
+#      (the 15m stack uses README-15m.md),
 #      BATCH (default 6) hourly files per upload commit for book_* tables,
 #      DAILY_AT=HH:MM (UTC) to keep running and publish once a day at that time (for a long-lived container).
 set -euo pipefail

@@ -312,8 +312,9 @@ pub async fn round_markets(
     round_start: i64,
     coins: &[String],
 ) -> Result<Vec<MarketRow>> {
-    if round_start <= 0 || round_start % 300 != 0 {
-        bail!("round_start must be unix seconds, a multiple of 300");
+    let secs = crate::util::round_secs() as i64;
+    if round_start <= 0 || round_start % secs != 0 {
+        bail!("round_start must be unix seconds, a multiple of {secs}");
     }
     let mut ms: Vec<MarketRow> = c
         .query("SELECT ?fields FROM markets FINAL WHERE round_start = toDateTime(?) ORDER BY coin")

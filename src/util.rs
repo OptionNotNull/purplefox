@@ -1,6 +1,30 @@
 //! Small shared helpers: time and price encoding.
 
-pub const ROUND_SECS: u64 = 300;
+/// Round length of the markets this process records/serves: Polymarket's `{coin}-updown-5m-*` or `-15m-*`.
+/// Set once at startup from `--tf` (default 5m); one process handles one timeframe.
+static TIMEFRAME: std::sync::OnceLock<(&'static str, u64)> = std::sync::OnceLock::new();
+
+pub fn set_timeframe(tf: &str) -> anyhow::Result<()> {
+    let v = match tf {
+        "5m" => ("5m", 300),
+        "15m" => ("15m", 900),
+        _ => anyhow::bail!("unknown timeframe {tf} (5m or 15m)"),
+    };
+    if TIMEFRAME.set(v).is_err() && TIMEFRAME.get() != Some(&v) {
+        anyhow::bail!("timeframe already set");
+    }
+    Ok(())
+}
+
+/// `5m` or `15m`, as in the market slugs.
+pub fn tf() -> &'static str {
+    TIMEFRAME.get().map_or("5m", |v| v.0)
+}
+
+/// Round length in seconds (300 or 900).
+pub fn round_secs() -> u64 {
+    TIMEFRAME.get().map_or(300, |v| v.1)
+}
 /// Prices are stored as integers: price * SCALE (0.5123 -> 5123).
 pub const SCALE: f64 = 10_000.0;
 
@@ -16,7 +40,7 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn round_start(now: u64) -> u64 {
-    now - now % ROUND_SECS
+    now - now % round_secs()
 }
 
 pub fn price_key(p: f64) -> i64 {

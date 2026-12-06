@@ -396,7 +396,7 @@ impl Upcoming {
             .retain(|_, m| m.round_start as i64 >= now as i64 - LAG);
         let first = crate::util::round_start(now);
         let mut want = Vec::new();
-        for start in (first..=now + LEAD as u64).step_by(crate::util::ROUND_SECS as usize) {
+        for start in (first..=now + LEAD as u64).step_by(crate::util::round_secs() as usize) {
             for c in &self.coins {
                 if !self.markets.contains_key(&crate::lookup::slug(c, start)) {
                     want.push((c.clone(), start));

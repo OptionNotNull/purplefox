@@ -422,7 +422,7 @@ impl Purplefox for Svc {
             )));
         }
         let start = r.round_start * 1000;
-        let end = start + crate::util::ROUND_SECS as i64 * 1000;
+        let end = start + crate::util::round_secs() as i64 * 1000;
         let to = r.to_ms.unwrap_or(end).min(end + replay::POST_MS);
         let from = r.from_ms.unwrap_or(start);
         if from < start - replay::PRE_MS || from >= to {

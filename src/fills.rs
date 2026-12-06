@@ -144,14 +144,15 @@ impl Rpc {
 
     /// First block with timestamp >= `ts` (unix seconds), at or below `head`.
     async fn block_at(&mut self, ts: i64, head: u64) -> Result<u64> {
-        let (mut lo, mut hi) = (0u64, head);
-        // Polygon makes ~1 block / 2 s: start from an estimate, then bisect.
+        // Start from an estimate at ~2 s / block, then widen until [lo, hi] brackets `ts` (block times drift, so
+        // the estimate can be off by days), then bisect.
         let est = head.saturating_sub(((self.block_ts(head).await? - ts).max(0) / 2) as u64);
-        if self.block_ts(est).await? >= ts {
-            hi = est;
-            lo = est.saturating_sub(100_000);
-        } else {
-            lo = est.max(lo);
+        let (mut lo, mut hi) = (est, head);
+        let mut step = 1_000u64;
+        while lo > 0 && self.block_ts(lo).await? >= ts {
+            hi = lo;
+            lo = lo.saturating_sub(step);
+            step *= 2;
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;

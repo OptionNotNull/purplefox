@@ -8,7 +8,7 @@ Rust collector for Polymarket 5m (or 15m, `PURPLEFOX_TF=15m`) Up/Down markets â†
 - Check: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
 - Schema changes: add `migrations/NNNN_name.sql`; never edit a shipped one.
 - API: `proto/purplefox.proto` (compiled by protox, no protoc).
-- Timeframe: one process records/serves one timeframe (`--tf`/`PURPLEFOX_TF`, default 5m; use `util::round_secs()`, never 300). Production runs a second `purplefox15` stack for 15m (own database, HF repo `polymarket-15m-updown`).
+- Timeframe: one process records/serves one timeframe (`--tf`/`PURPLEFOX_TF`, default 5m; use `util::round_secs()`, never 300). Production runs a second stack for 15m (services `*-15m`, database `purplefox_15m`, HF repo `polymarket-15m-updown`).
 - Fills: `purplefox fills` reads Polygon `OrderFilled` logs for the recorded markets (see `src/fills.rs`).
 - Replay order is the global `seq`; Polymarket's `best_bid=0`/`best_ask=1` means an empty side.
 - Commit with the `commit-work` skill, Conventional Commits.
